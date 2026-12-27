@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Pemasang Tema GRUB
+GenericName=Pengatur Tema dan Menu Boot
+Comment=Pasang tema GRUB dan atur urutan menu boot dengan cadangan otomatis
+Exec=pemasang-tema-grub
+Icon=pemasang-tema-grub
+Terminal=false
+Categories=System;Settings;
+Keywords=GRUB;tema;boot;menu;theme;
+StartupNotify=true
+X-AppImage-Version=1.0.0

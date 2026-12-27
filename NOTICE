@@ -1,0 +1,12 @@
+Pemasang Tema GRUB
+Copyright 2026 dumyryzen203
+
+Produk ini dilisensikan di bawah Apache License, Version 2.0.
+Lihat berkas LICENSE untuk teks lengkap lisensinya.
+
+Perangkat lunak ini disediakan "SEBAGAIMANA ADANYA" (AS IS), tanpa
+garansi apa pun. Penulis dan kontributor tidak bertanggung jawab atas
+kerusakan apa pun yang timbul dari pemakaian perangkat lunak ini,
+sejauh diizinkan hukum yang berlaku (Apache-2.0 pasal 7 dan 8).
+Pengguna menanggung sendiri seluruh risiko pemakaian, termasuk risiko
+komputer gagal boot setelah mengubah konfigurasi GRUB.

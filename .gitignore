@@ -1,0 +1,6 @@
+AppDir/
+.tmp/
+__pycache__/
+*.pyc
+*.AppImage
+asli-grub-theme-installer.py
