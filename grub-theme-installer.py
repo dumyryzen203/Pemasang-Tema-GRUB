@@ -53,7 +53,7 @@ import time
 import zipfile
 
 APP = "Pemasang Tema GRUB"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 # Awalan path sistem. Sengaja TIDAK diambil dari environment: proses root tidak
 # boleh diarahkan ke folder lain oleh variabel lingkungan. Uji otomatis
 # mengganti konstanta ini langsung di modul (monkeypatch), bukan lewat env.
@@ -1254,6 +1254,19 @@ def _validate_theme_assets(root):
         raise Fail("theme.txt terlalu besar; ini bukan tema GRUB yang wajar.")
     with _open_regular(txt_path) as f:
         text = f.read(MAX_THEME_TXT).decode("utf-8", "replace")
+    # Parser tema GRUB hanya menerima bilangan bulat; angka desimal seperti
+    # "top = 72.5%" membuat boot menampilkan "error: unrecognized number"
+    # dan tema gagal dimuat. Tolak sebelum dipasang. Teks di dalam tanda
+    # kutip (judul, label) tidak ikut diperiksa.
+    unquoted = re.sub(r'"[^"]*"', '""', text)
+    decimals = re.findall(r'[:=]\s*(-?\d+\.\d+\s*%?)', unquoted)
+    if decimals:
+        raise Fail(
+            "theme.txt mengandung angka desimal (%s). GRUB hanya menerima "
+            "bilangan bulat untuk posisi/ukuran tema; angka desimal "
+            "menyebabkan error 'unrecognized number' saat boot. Ubah "
+            "menjadi bilangan bulat, misalnya 72.5%% menjadi 72%%, lalu "
+            "coba lagi." % ", ".join(decimals[:4]))
     refs = []
     img = desktop_image(text)
     if img:

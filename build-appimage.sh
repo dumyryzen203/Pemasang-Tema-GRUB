@@ -1,5 +1,5 @@
 #!/bin/bash
-# Membuat Pemasang-Tema-GRUB-1.0.0-x86_64.AppImage
+# Membuat Pemasang-Tema-GRUB-1.0.1-x86_64.AppImage
 #
 # Aplikasi ini memakai Python 3 + GTK3 (python3-gi) dari sistem, yang di
 # Linux Mint/Ubuntu biasanya sudah terpasang. AppImage hanya membungkus
@@ -7,7 +7,7 @@
 # memberi pesan jelas bila belum ada.
 set -euo pipefail
 cd "$(dirname "$0")"
-VERSION="1.0.0"
+VERSION="1.0.1"
 OUT="Pemasang-Tema-GRUB-${VERSION}-x86_64.AppImage"
 export TMPDIR="${TMPDIR:-$PWD/.tmp}"
 mkdir -p "$TMPDIR"

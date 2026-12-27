@@ -277,6 +277,32 @@ class TestCopyTheme(Sandbox):
         self.assertEqual(gti.find_theme_roots(linkbase), [])
 
 
+class TestThemeValidation(Sandbox):
+    def test_decimal_geometry_rejected(self):
+        # Regresi 2026-12-27: top = 72.5% membuat GRUB menampilkan
+        # "error: unrecognized number" dan tema gagal dimuat.
+        root = os.path.join(self.root, "tema-desimal")
+        os.makedirs(root)
+        with open(os.path.join(root, "theme.txt"), "w") as f:
+            f.write('desktop-image: "bg.png"\n+ label {\n'
+                    '    top = 72.5%\n    text = "Versi 1.0"\n}\n')
+        with open(os.path.join(root, "bg.png"), "wb") as f:
+            f.write(b"GAMBAR")
+        with self.assertRaises(gti.Fail) as cm:
+            gti._validate_theme_assets(root)
+        self.assertIn("72.5%", str(cm.exception))
+
+    def test_quoted_decimal_and_integer_percent_ok(self):
+        root = os.path.join(self.root, "tema-bulat")
+        os.makedirs(root)
+        with open(os.path.join(root, "theme.txt"), "w") as f:
+            f.write('desktop-image: "bg.png"\ntitle-text: "Mint 22.3"\n'
+                    '+ label {\n    top = 72%\n    left = 50%+10\n}\n')
+        with open(os.path.join(root, "bg.png"), "wb") as f:
+            f.write(b"GAMBAR")
+        gti._validate_theme_assets(root)  # tidak boleh raise
+
+
 class TestPreview(Sandbox):
     def test_preview_folder_traversal(self):
         secret = os.path.join(self.root, "rahasia.png")

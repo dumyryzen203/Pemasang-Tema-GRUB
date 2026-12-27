@@ -1,4 +1,4 @@
-# Pemasang Tema GRUB 1.0.0
+# Pemasang Tema GRUB 1.0.1
 
 > **Peringatan — gunakan atas risiko Anda sendiri.**
 > Aplikasi ini mengubah konfigurasi boot (`/etc/default/grub`,
@@ -21,7 +21,7 @@ otomatis sebelum setiap perubahan.
 
 1. Beri izin eksekusi: klik kanan berkas AppImage → Properti → Izin →
    centang "Izinkan menjalankan berkas sebagai program"
-   (atau `chmod +x Pemasang-Tema-GRUB-1.0.0-x86_64.AppImage`).
+   (atau `chmod +x Pemasang-Tema-GRUB-1.0.1-x86_64.AppImage`).
 2. Klik dua kali. Pilih arsip/folder tema, lalu **Pasang tema**.
 3. Kata sandi admin diminta saat perubahan diterapkan. Restart untuk
    melihat tema baru.
@@ -34,7 +34,7 @@ Syarat di komputer:
   menampilkan pesan cara memasangnya.
 - FUSE untuk menjalankan AppImage (sama seperti AppImage lain). Bila
   AppImage tidak bisa jalan karena FUSE, jalankan dari terminal dengan
-  `./Pemasang-Tema-GRUB-1.0.0-x86_64.AppImage --appimage-extract-and-run`.
+  `./Pemasang-Tema-GRUB-1.0.1-x86_64.AppImage --appimage-extract-and-run`.
 
 Simpan AppImage di folder yang hanya bisa ditulis akun Anda sendiri
 (misalnya folder Rumah/Downloads milik Anda), bukan folder bersama,
@@ -73,7 +73,7 @@ kata sandi.
 Tab **Cadangan** → **Hapus helper admin & hook apt**, atau dari terminal:
 
 ```sh
-./Pemasang-Tema-GRUB-1.0.0-x86_64.AppImage uninstall-helper
+./Pemasang-Tema-GRUB-1.0.1-x86_64.AppImage uninstall-helper
 ```
 
 Tema, cadangan, dan pengaturan urutan menu tidak dihapus, tetapi urutan
@@ -84,13 +84,13 @@ tampilan bawaan, gunakan tab Cadangan → **Kembalikan ke bawaan**.
 ## Mode terminal
 
 ```sh
-./Pemasang-Tema-GRUB-1.0.0-x86_64.AppImage --help
-./Pemasang-Tema-GRUB-1.0.0-x86_64.AppImage install tema.tar.gz
-./Pemasang-Tema-GRUB-1.0.0-x86_64.AppImage list
-./Pemasang-Tema-GRUB-1.0.0-x86_64.AppImage entries
-./Pemasang-Tema-GRUB-1.0.0-x86_64.AppImage backup
-./Pemasang-Tema-GRUB-1.0.0-x86_64.AppImage restore ID-CADANGAN
-./Pemasang-Tema-GRUB-1.0.0-x86_64.AppImage reset
+./Pemasang-Tema-GRUB-1.0.1-x86_64.AppImage --help
+./Pemasang-Tema-GRUB-1.0.1-x86_64.AppImage install tema.tar.gz
+./Pemasang-Tema-GRUB-1.0.1-x86_64.AppImage list
+./Pemasang-Tema-GRUB-1.0.1-x86_64.AppImage entries
+./Pemasang-Tema-GRUB-1.0.1-x86_64.AppImage backup
+./Pemasang-Tema-GRUB-1.0.1-x86_64.AppImage restore ID-CADANGAN
+./Pemasang-Tema-GRUB-1.0.1-x86_64.AppImage reset
 ```
 
 Perintah yang mengubah sistem meminta hak admin sendiri (sudo di
