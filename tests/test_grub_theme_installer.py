@@ -1452,10 +1452,11 @@ class TestUsbCdIgnore(Sandbox):
 
 
 class _FakeResponse:
-    def __init__(self, body, url, status=200):
+    def __init__(self, body, url, status=200, headers=None):
         self._body = body
         self._url = url
         self.status = status
+        self.headers = headers or {}
         self._pos = 0
 
     def read(self, n=-1):
@@ -1506,6 +1507,49 @@ def _mock_opener(payload, body, sha_body=None, final_url=None):
         if url.endswith(".sha256"):
             return _FakeResponse(sha_body or b"", final_url or url)
         return _FakeResponse(body, final_url or url)
+    return opener
+
+
+def _atom_feed(entries):
+    """entries: [(tag, catatan_html)] -> bytes feed Atom seperti GitHub."""
+    items = []
+    for tag, notes in entries:
+        tag = tag.replace("&", "&amp;")  # seperti feed GitHub asli
+        items.append(
+            "<entry><id>tag:github.com,2008:Repository/1/%s</id>"
+            "<link rel=\"alternate\" href=\"https://github.com/"
+            "dumyryzen203/Pemasang-Tema-GRUB/releases/tag/%s\"/>"
+            "<title>Rilis %s</title>"
+            "<content type=\"html\">&lt;p&gt;%s&lt;/p&gt;</content>"
+            "</entry>" % (tag, tag, tag, notes))
+    return ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            "<feed xmlns=\"http://www.w3.org/2005/Atom\">"
+            + "".join(items) + "</feed>").encode()
+
+
+def _atom_opener(feed, body, sha_body=None, api_code=403,
+                 head_size="auto", sha_error=False):
+    """API gagal (default 403 rate limit), feed Atom menjawab."""
+    def opener(url, timeout, method=None):
+        if url == gti.UPDATE_API_URL:
+            raise gti.urllib.error.HTTPError(url, api_code, "x",
+                                             None, None)
+        if url == gti.UPDATE_ATOM_URL:
+            if isinstance(feed, Exception):
+                raise feed
+            return _FakeResponse(feed, url)
+        if url.endswith(".sha256"):
+            if sha_error:
+                raise gti.urllib.error.HTTPError(url, 404, "x",
+                                                 None, None)
+            return _FakeResponse(sha_body or b"", url)
+        if method == "HEAD":
+            if head_size is None:
+                raise gti.urllib.error.URLError("HEAD gagal")
+            size = len(body) if head_size == "auto" else head_size
+            return _FakeResponse(b"", url,
+                                 headers={"Content-Length": str(size)})
+        return _FakeResponse(body, url)
     return opener
 
 
@@ -1572,7 +1616,9 @@ class TestUpdate(Sandbox):
         def opener_down(url, timeout):
             raise gti.urllib.error.URLError("tidak ada jaringan")
         data = gti.update_check_data(opener=opener_down)
-        self.assertIn("Tidak dapat memeriksa", data["error"])
+        self.assertIn("API GitHub tidak dapat dihubungi", data["error"])
+        self.assertIn("jalur cadangan juga gagal", data["error"])
+        self.assertIsNone(data["source"])
 
     def test_wrong_asset_and_evil_url_rejected(self):
         payload, body = _release_payload(asset_name="aplikasi-lain.AppImage")
@@ -1674,6 +1720,123 @@ class TestUpdate(Sandbox):
             gti.cmd_update(argparse.Namespace(yes=True))
         self.assertNotIn("update", gti.ROOT_CMDS)
         self.assertNotIn("update-check", gti.ROOT_CMDS)
+
+    def test_api_403_atom_fallback_finds_update_and_installs(self):
+        # Kasus pengguna: API 403 rate limit, rilis v1.2.0 ada.
+        body = b"\x7fELF-appimage-1.2.0"
+        name = "Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage"
+        sha_body = ("%s  %s\n" % (hashlib.sha256(body).hexdigest(),
+                                  name)).encode()
+        feed = _atom_feed([("v1.2.0", "Perbaikan &amp; fitur baru."),
+                           ("Aplikasi_&_Tema_Grub", "paket"),
+                           ("v1.1.1", "lama")])
+        opener = _atom_opener(feed, body, sha_body=sha_body)
+        data = gti.update_check_data(opener=opener, current="1.1.1")
+        self.assertEqual(data["source"], "atom")
+        self.assertTrue(data["available"])
+        self.assertTrue(data["can_install"])
+        self.assertEqual(data["latest"], "1.2.0")
+        self.assertEqual(data["size"], len(body))  # dari HEAD
+        self.assertEqual(
+            data["download_url"],
+            "https://github.com/dumyryzen203/Pemasang-Tema-GRUB/"
+            "releases/download/v1.2.0/" + name)
+        self.assertEqual(data["sha256"],
+                         hashlib.sha256(body).hexdigest())
+        self.assertEqual(data["sha256_source"], "sha256-asset")
+        self.assertIn("Perbaikan", data["notes"])
+        self.assertNotIn("<p>", data["notes"])
+        # Unduhan lewat jalur cadangan terverifikasi + terpasang.
+        target = os.path.join(self.root, "Aplikasi.AppImage")
+        with open(target, "wb") as f:
+            f.write(b"\x7fELF-lama")
+        os.environ["APPIMAGE"] = target
+        saved_version = gti.VERSION
+        gti.VERSION = "1.1.1"
+        try:
+            result = gti.perform_update(opener=opener)
+        finally:
+            gti.VERSION = saved_version
+        self.assertTrue(result["updated"])
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), body)
+
+    def test_api_403_atom_also_fails_error_names_both(self):
+        feed = gti.urllib.error.URLError("feed tidak terjangkau")
+        data = gti.update_check_data(
+            opener=_atom_opener(feed, b""), current="1.1.1")
+        self.assertFalse(data["available"])
+        self.assertIsNone(data["source"])
+        self.assertIn("HTTP 403", data["error"])
+        self.assertIn("membatasi permintaan", data["error"])
+        self.assertIn("jalur cadangan juga gagal", data["error"])
+        self.assertNotIn("Periksa koneksi internet", data["error"])
+
+    def test_atom_only_non_version_and_same_version(self):
+        feed = _atom_feed([("Aplikasi_&_Tema_Grub", "paket")])
+        data = gti.update_check_data(
+            opener=_atom_opener(feed, b""), current="1.1.1")
+        self.assertFalse(data["available"])
+        self.assertEqual(data["source"], "atom")
+        self.assertIn("Belum ada rilis versi", data["error"])
+        feed = _atom_feed([("v1.2.1", "sama")])
+        data = gti.update_check_data(opener=_atom_opener(feed, b""))
+        self.assertFalse(data["available"])  # sudah terbaru
+        self.assertIsNone(data["error"])
+        self.assertEqual(data["latest"], "1.2.1")
+        self.assertEqual(data["source"], "atom")
+
+    def test_atom_sha256_missing_or_broken_refused(self):
+        body = b"\x7fELF-baru"
+        feed = _atom_feed([("v1.3.0", "baru")])
+        # .sha256 tidak bisa diambil
+        data = gti.update_check_data(
+            opener=_atom_opener(feed, body, sha_error=True))
+        self.assertTrue(data["available"])
+        self.assertFalse(data["can_install"])
+        self.assertIn("SHA-256", data["error"])
+        # isi .sha256 rusak
+        data = gti.update_check_data(
+            opener=_atom_opener(feed, body, sha_body=b"bukan hash\n"))
+        self.assertFalse(data["can_install"])
+        # hash untuk berkas lain
+        wrong = ("%s  Berkas-Lain.AppImage\n"
+                 % hashlib.sha256(body).hexdigest()).encode()
+        data = gti.update_check_data(
+            opener=_atom_opener(feed, body, sha_body=wrong))
+        self.assertFalse(data["can_install"])
+        self.assertIn("nama berkas lain", data["error"])
+        with self.assertRaises(gti.Fail):
+            gti.perform_update(
+                opener=_atom_opener(feed, body, sha_body=wrong))
+
+    def test_atom_head_fails_size_none_still_installs(self):
+        body = b"\x7fELF-tanpa-ukuran"
+        name = "Pemasang-Tema-GRUB-1.3.0-x86_64.AppImage"
+        sha_body = ("%s  %s\n" % (hashlib.sha256(body).hexdigest(),
+                                  name)).encode()
+        feed = _atom_feed([("v1.3.0", "baru")])
+        opener = _atom_opener(feed, body, sha_body=sha_body,
+                              head_size=None)
+        data = gti.update_check_data(opener=opener)
+        self.assertTrue(data["can_install"])
+        self.assertIsNone(data["size"])
+        self.assertEqual(gti._size_text(data["size"]), "sekitar 1 MB")
+        target = os.path.join(self.root, "Aplikasi.AppImage")
+        with open(target, "wb") as f:
+            f.write(b"\x7fELF-lama")
+        os.environ["APPIMAGE"] = target
+        result = gti.perform_update(opener=opener)
+        self.assertTrue(result["updated"])
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), body)
+
+    def test_api_success_source_api(self):
+        payload, body = _release_payload()
+        data = gti.update_check_data(opener=_mock_opener(payload, body))
+        self.assertEqual(data["source"], "api")
+        self.assertTrue(data["can_install"])
+
 
 
 
@@ -1836,6 +1999,22 @@ class TestGuiStub(Sandbox):
             self.assertIn("Pembaruan", tab_labels)
             self.assertEqual(win.hotkey_entries["g"].get_text(), "g")
             self.assertFalse(win.btn_update_download._sensitive)
+            # Tab Pembaruan menampilkan penyebab asli, bukan generik.
+            win.run_json = lambda argv, root, cb, timeout=30: cb(
+                {"current": gti.VERSION, "available": False,
+                 "error": "GitHub membatasi permintaan dari jaringan "
+                          "ini (HTTP 403) dan jalur cadangan juga "
+                          "gagal: feed tidak terjangkau."})
+            win.on_update_check()
+            self.assertIn("HTTP 403",
+                          win.update_status.get_text())
+            self.assertNotIn("Periksa koneksi internet",
+                             win.update_status.get_text())
+            win.run_json = lambda argv, root, cb, timeout=30: cb(
+                {"error": "TimeoutExpired: update-check"})
+            win.on_update_check()
+            self.assertIn("TimeoutExpired",
+                          win.update_status.get_text())
             # Tombol abaikan mode CD: label mengikuti status.
             self.assertEqual(win.btn_usb_cd.get_label(),
                              "Abaikan mode CD driver WiFi USB")
@@ -1915,6 +2094,108 @@ class TestGuiStub(Sandbox):
             time.sleep(0.5)  # thread refresh selesai
         finally:
             gti._privileged_command = saved_priv
+
+
+# ------------------------------------------------------------------ audit
+class TestAudit121(Sandbox):
+    """Audit menyeluruh 1.2.1: celah yang belum dibuktikan tes lama."""
+
+    def test_cli_invalid_args_no_traceback(self):
+        import subprocess
+        cases = [["perintah-aneh"], ["install"], ["install", "--bogus", "x"],
+                 ["remove"], ["restore"], ["restore", "../../etc"],
+                 ["delete-backup", "../../etc"], ["set-order"],
+                 ["set-order", "--data", "bukan-json"],
+                 ["rescue-install", "--hotkey-g", "ee"],
+                 ["usb-cd-ignore", "--bogus"], ["update", "--bogus"],
+                 ["entries", "--bogus"], ["list", "--bogus"],
+                 ["backup", "--bogus"], ["reset", "--bogus"]]
+        for argv in cases:
+            r = subprocess.run([sys.executable, SCRIPT] + argv,
+                               capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0, argv)
+            self.assertNotIn("Traceback", r.stderr, argv)
+            self.assertTrue((r.stdout + r.stderr).strip(), argv)
+        for argv in (["--help"], ["--version"]):
+            r = subprocess.run([sys.executable, SCRIPT] + argv,
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, argv)
+            self.assertNotIn("Traceback", r.stderr, argv)
+
+    def test_shell_injection_names_rejected(self):
+        for evil in ("$(reboot)", "`reboot`", "a;reboot", "a|reboot",
+                     "../keluar", "a/b"):
+            with self.assertRaises(gti.Fail, msg=evil):
+                gti.cmd_remove(argparse.Namespace(name=evil))
+        # Argumen helper selalu daftar argv, bukan string shell; perintah
+        # di luar ROOT_CMDS ditolak dispatch helper.
+        self.assertNotIn("update", gti.ROOT_CMDS)
+        self.assertNotIn("update-check", gti.ROOT_CMDS)
+        self.assertNotIn("gui", gti.ROOT_CMDS)
+        for evil in (["gui"], ["update", "--yes"], ["sh", "-c", "id"],
+                     ["disable;reboot"], []):
+            rc = gti.main(["__helper-run", json.dumps(evil)])
+            self.assertEqual(rc, 1, evil)
+        with open(SCRIPT, encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn("shell=True", src)
+        self.assertNotIn("os.system", src)
+
+    def test_auto_backup_before_each_change(self):
+        src = self.make_theme()
+        gti.cmd_install(self.install_args(src))
+        n = len(gti.list_backups())
+        self.assertGreaterEqual(n, 1)
+        gti.cmd_set_order(argparse.Namespace(
+            data=json.dumps({"order": ["windows", "mint"],
+                             "hidden": [], "renames": {}})))
+        self.assertGreater(len(gti.list_backups()), n)
+        n = len(gti.list_backups())
+        gti.cmd_disable(argparse.Namespace())
+        self.assertGreater(len(gti.list_backups()), n)
+
+    def test_all_gui_tabs_and_confirm_gates(self):
+        gtk = _install_gtk_stub()
+        self.assertEqual(gti.run_gui(), 0)
+        win = gtk.Window.instances[-1]
+        labels = [label._text for _c, label in win.controls._pages]
+        self.assertEqual(labels, ["Tema", "Urutan menu boot",
+                                  "Penyelamat", "Cadangan",
+                                  "Pembaruan"])
+        # Aksi berbahaya berhenti di konfirmasi "tidak": tidak ada
+        # perintah yang dijalankan.
+        sent = []
+        win.start = lambda argv, *a, **k: sent.append(list(argv))
+        win.start_user = lambda argv, *a, **k: sent.append(list(argv))
+        win.confirm = lambda text: False
+        win.on_disable()
+        win.on_reset_order()
+        win.on_reset()
+        win.on_update_download()
+        win.on_rescue_remove()
+        self.assertEqual(sent, [])
+
+    def test_install_from_tar_and_zip_and_list(self):
+        src = self.make_theme("tema-arsip")
+        tar_path = os.path.join(self.root, "tema-arsip.tar.gz")
+        with tarfile.open(tar_path, "w:gz") as tf:
+            tf.add(src, arcname="tema-arsip")
+        gti.cmd_install(self.install_args(tar_path))
+        self.assertEqual(gti.active_theme_path(),
+                         "/boot/grub/themes/tema-arsip/theme.txt")
+        zip_path = os.path.join(self.root, "tema-zip.zip")
+        with zipfile.ZipFile(zip_path, "w") as z:
+            z.writestr("tema-zip/theme.txt",
+                       'desktop-image: "background.png"\n')
+            z.writestr("tema-zip/background.png", b"GAMBAR")
+        gti.cmd_install(self.install_args(zip_path))
+        self.assertEqual(gti.active_theme_path(),
+                         "/boot/grub/themes/tema-zip/theme.txt")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_list(argparse.Namespace())
+        self.assertIn("tema-arsip", buf.getvalue())
+        self.assertIn("tema-zip", buf.getvalue())
 
 
 if __name__ == "__main__":

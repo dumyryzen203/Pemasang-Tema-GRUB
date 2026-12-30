@@ -50,6 +50,7 @@ AppImage milik pengguna biasa dan belum tentu bisa dibaca proses root.
 """
 import argparse
 import hashlib
+import html
 import json
 import os
 import re
@@ -64,9 +65,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import xml.etree.ElementTree as ET
 
 APP = "Pemasang Tema GRUB"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 # Awalan path sistem. Sengaja TIDAK diambil dari environment: proses root tidak
 # boleh diarahkan ke folder lain oleh variabel lingkungan. Uji otomatis
 # mengganti konstanta ini langsung di modul (monkeypatch), bukan lewat env.
@@ -2486,10 +2488,20 @@ def _rescue_kernel_stale(block_text):
 # non-versi (mis. paket aplikasi+tema) yang tidak boleh menghalangi
 # pembaruan. Aplikasi memilih tag versi X.Y.Z tertinggi yang bukan
 # draft/prerelease.
+# Dua jalur cek: API GitHub dulu (memberi digest + ukuran pasti),
+# lalu feed Atom publik rilis sebagai cadangan. API tanpa login
+# dibatasi 60 permintaan/jam per IP; IP bersama/NAT (mis. voucher)
+# mudah habis dan menjawab HTTP 403/429 padahal internet sehat --
+# itu yang membuat tab Pembaruan gagal di 1.1.1/1.2.0. Feed Atom
+# tidak kena batas itu; asetnya dibangun deterministik dari tag dan
+# SHA-256 wajib dari berkas .sha256 pendamping, jadi validasi
+# integritas tidak dilonggarkan. Field 'source' di JSON menunjukkan
+# jalur yang menjawab ("api"/"atom").
 UPDATE_API_URL = ("https://api.github.com/repos/dumyryzen203/"
                   "Pemasang-Tema-GRUB/releases?per_page=20")
 UPDATE_RELEASES_URL = ("https://github.com/dumyryzen203/"
                        "Pemasang-Tema-GRUB/releases")
+UPDATE_ATOM_URL = UPDATE_RELEASES_URL + ".atom"
 _UPDATE_REPO_PATH = "/dumyryzen203/Pemasang-Tema-GRUB/"
 _UPDATE_HOSTS = {"api.github.com", "github.com",
                  "objects.githubusercontent.com",
@@ -2518,16 +2530,17 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _open_update_url(url, opener=None, timeout=30, accept=None):
+def _open_update_url(url, opener=None, timeout=30, accept=None,
+                     method=None):
     """Buka URL pembaruan; opener dapat diinject untuk tes (callable
     (url, timeout) -> response). URL akhir selalu divalidasi."""
     headers = {"User-Agent": "%s/%s" % (APP.replace(" ", "-"), VERSION)}
     if accept:
         headers["Accept"] = accept
     if opener is not None:
-        resp = opener(url, timeout)
+        resp = opener(url, timeout, method) if method else opener(url, timeout)
     else:
-        req = urllib.request.Request(url, headers=headers)
+        req = urllib.request.Request(url, headers=headers, method=method)
         opener_obj = urllib.request.build_opener(_SafeRedirectHandler())
         resp = opener_obj.open(req, timeout=timeout)
     final = resp.geturl() if hasattr(resp, "geturl") else url
@@ -2567,20 +2580,193 @@ def _valid_release_asset_url(url, asset_name):
 
 
 def _sanitize_notes(body):
-    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f<>]", " ", str(body or ""))
+    text = str(body or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f<>]", " ", text)
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     return text[:600].strip()
 
 
-def update_check_data(opener=None):
+def _size_text(size):
+    if isinstance(size, int) and size > 0:
+        return "%.1f MB" % (size / (1024 * 1024))
+    return "sekitar 1 MB"
+
+
+def _fetch_sha256_asset(sha_url, asset_name, opener=None):
+    """Ambil SHA-256 dari berkas .sha256 pendamping. Mengembalikan
+    (hash, None) atau (None, pesan_error). Nama berkas di dalam
+    .sha256, bila ada, harus cocok dengan aset yang akan diunduh."""
+    try:
+        resp = _open_update_url(sha_url, opener=opener, timeout=20)
+        try:
+            text = _read_limited(resp, 64 * 1024).decode(
+                "utf-8", "replace")
+        finally:
+            resp.close()
+    except (OSError, Fail) as e:
+        return None, ("berkas .sha256 tidak dapat diambil (%s)"
+                      % _sanitize_notes(str(e))[:160])
+    for line in text.splitlines():
+        m = re.match(r"^\s*([0-9A-Fa-f]{64})(?:\s+\*?(\S+))?\s*$", line)
+        if not m:
+            continue
+        name = m.group(2)
+        if name and os.path.basename(name) != asset_name:
+            return None, ("berkas .sha256 menyebut nama berkas lain "
+                          "(%s), bukan %s"
+                          % (os.path.basename(name)[:80], asset_name))
+        return m.group(1).lower(), None
+    return None, "berkas .sha256 tidak memuat hash SHA-256 yang valid"
+
+
+def _head_update_size(url, opener=None):
+    """Ukuran aset lewat HEAD (redirect hanya ke host GitHub wajar,
+    divalidasi _open_update_url). Gagal/tidak wajar -> None; ukuran
+    hanya untuk ditampilkan, integritas dijaga SHA-256."""
+    try:
+        resp = _open_update_url(url, opener=opener, timeout=20,
+                                method="HEAD")
+        try:
+            headers = getattr(resp, "headers", None) or {}
+            raw = None
+            if hasattr(headers, "get"):
+                raw = headers.get("Content-Length") or \
+                    headers.get("content-length")
+            size = int(raw) if raw is not None else None
+        finally:
+            resp.close()
+    except Exception:
+        return None
+    if size is None or size <= 0 or size > MAX_UPDATE_BYTES:
+        return None
+    return size
+
+
+def _atom_release_candidates(raw):
+    """[(versi_tuple, versi_str, catatan, release_url)] dari feed
+    Atom rilis; tag non-versi dilewati. Raise ValueError bila feed
+    tidak dapat diurai."""
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as e:
+        raise ValueError("feed rilis tidak dapat diurai (%s)" % e)
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    out = []
+    for entry in root.findall("a:entry", ns):
+        link = ""
+        for el in entry.findall("a:link", ns):
+            href = el.get("href") or ""
+            if "/releases/tag/" in href:
+                link = href
+                break
+        ident = entry.findtext("a:id", default="", namespaces=ns)
+        tag = None
+        for text in (link, ident):
+            m = re.search(r"/releases/tag/(v?\d+\.\d+\.\d+)$",
+                          str(text or "").strip())
+            if m:
+                tag = m.group(1)
+                break
+            m = re.search(r"[:/](v\d+\.\d+\.\d+)$",
+                          str(text or "").strip())
+            if m:
+                tag = m.group(1)
+                break
+        parsed = _parse_version(tag or "")
+        if parsed is None:
+            continue
+        if link:
+            u = urllib.parse.urlparse(link)
+            if u.scheme != "https" or u.hostname != "github.com" \
+                    or not u.path.startswith(_UPDATE_REPO_PATH
+                                             + "releases/tag/"):
+                continue
+        content = entry.findtext("a:content", default="",
+                                 namespaces=ns)
+        notes = html.unescape(re.sub(r"<[^>]+>", " ", content or ""))
+        version_str = "%d.%d.%d" % parsed
+        out.append((parsed, version_str, _sanitize_notes(notes),
+                    link or (UPDATE_RELEASES_URL + "/tag/v"
+                             + version_str)))
+    return out
+
+
+def _update_check_atom(data, current, opener, api_error):
+    """Jalur cadangan feed Atom. Mengisi data; error akhir menyebut
+    penyebab API dan kegagalan cadangan apa adanya."""
+    try:
+        resp = _open_update_url(UPDATE_ATOM_URL, opener=opener,
+                                timeout=20,
+                                accept="application/atom+xml")
+        try:
+            raw = _read_limited(resp, 4 * 1024 * 1024)
+        finally:
+            resp.close()
+        candidates = _atom_release_candidates(raw)
+    except urllib.error.HTTPError as e:
+        detail = "feed rilis menjawab HTTP %s" % e.code
+        data["error"] = ("%s dan jalur cadangan juga gagal: %s. "
+                         "Coba lagi nanti." % (api_error, detail))
+        return data
+    except (OSError, ValueError, Fail) as e:
+        detail = _sanitize_notes(str(e))[:200] or type(e).__name__
+        data["error"] = ("%s dan jalur cadangan juga gagal: %s. "
+                         "Coba lagi nanti." % (api_error, detail))
+        return data
+    data["source"] = "atom"
+    if not candidates:
+        data["error"] = ("Belum ada rilis versi aplikasi (tag vX.Y.Z) "
+                         "di GitHub Releases.")
+        return data
+    latest, latest_str, notes, release_url = max(
+        candidates, key=lambda c: c[0])
+    data["latest"] = latest_str
+    data["notes"] = notes
+    data["release_url"] = release_url
+    if latest <= current:
+        return data  # sudah terbaru; downgrade/sama tidak ditawarkan
+    asset_name = "Pemasang-Tema-GRUB-%s-x86_64.AppImage" % latest_str
+    base = (UPDATE_RELEASES_URL + "/download/v" + latest_str + "/")
+    download_url = base + asset_name
+    sha_url = download_url + ".sha256"
+    if not _valid_release_asset_url(download_url, asset_name) \
+            or not _valid_release_asset_url(sha_url,
+                                            asset_name + ".sha256"):
+        data["error"] = ("URL unduhan aset rilis %s tidak menunjuk "
+                         "repo resmi aplikasi; ditolak demi keamanan."
+                         % latest_str)
+        return data
+    data.update({"available": True, "asset_name": asset_name,
+                 "download_url": download_url,
+                 "size": _head_update_size(download_url,
+                                           opener=opener)})
+    digest, problem = _fetch_sha256_asset(sha_url, asset_name,
+                                          opener=opener)
+    if digest is None:
+        data["error"] = ("Rilis %s ada, tetapi SHA-256-nya tidak "
+                         "dapat diverifikasi (%s), jadi pembaruan "
+                         "tidak dipasang otomatis. Unduh manual dari "
+                         "%s dan periksa sendiri."
+                         % (latest_str, problem, release_url))
+        return data
+    data["sha256"] = digest
+    data["sha256_source"] = "sha256-asset"
+    data["can_install"] = True
+    return data
+
+
+def update_check_data(opener=None, current=None):
     """Cek rilis terbaru. Tidak pernah raise untuk kegagalan jaringan:
-    error dilaporkan di field 'error' agar GUI/CLI bisa menampilkannya."""
-    data = {"current": VERSION, "latest": None, "available": False,
+    error dilaporkan di field 'error' agar GUI/CLI bisa menampilkannya.
+    current dapat dipaksa (tes/diagnosis); default versi aplikasi."""
+    current_str = current or VERSION
+    current_tuple = _parse_version(current_str) or (0, 0, 0)
+    data = {"current": current_str, "latest": None, "available": False,
             "size": None, "notes": "", "asset_name": None,
             "download_url": None, "sha256": None, "sha256_source": None,
             "can_install": False, "release_url": UPDATE_RELEASES_URL,
-            "error": None}
+            "source": None, "error": None}
     try:
         resp = _open_update_url(UPDATE_API_URL, opener=opener, timeout=20,
                                 accept="application/vnd.github+json")
@@ -2590,16 +2776,24 @@ def update_check_data(opener=None):
             resp.close()
         releases = json.loads(raw.decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
-        data["error"] = ("Belum ada rilis yang diterbitkan di GitHub "
-                         "(HTTP 404)." if e.code == 404 else
-                         "GitHub menjawab HTTP %s saat memeriksa "
-                         "pembaruan." % e.code)
-        return data
+        if e.code == 404:
+            data["error"] = ("Belum ada rilis yang diterbitkan di "
+                             "GitHub (HTTP 404).")
+            return data
+        if e.code in (403, 429):
+            api_error = ("GitHub membatasi permintaan dari jaringan "
+                         "ini (HTTP %s, batas API tanpa login)"
+                         % e.code)
+        else:
+            api_error = "API GitHub menjawab HTTP %s" % e.code
+        return _update_check_atom(data, current_tuple, opener,
+                                  api_error)
     except (OSError, ValueError, Fail) as e:
-        data["error"] = ("Tidak dapat memeriksa pembaruan: %s. Periksa "
-                         "koneksi internet, lalu coba lagi."
-                         % _sanitize_notes(str(e))[:200])
-        return data
+        detail = _sanitize_notes(str(e))[:200] or type(e).__name__
+        api_error = "API GitHub tidak dapat dihubungi (%s)" % detail
+        return _update_check_atom(data, current_tuple, opener,
+                                  api_error)
+    data["source"] = "api"
     if isinstance(releases, dict):
         releases = [releases]
     if not isinstance(releases, list):
@@ -2629,7 +2823,7 @@ def update_check_data(opener=None):
             and urllib.parse.urlparse(html_url).path.startswith(
                 _UPDATE_REPO_PATH + "releases/")):
         data["release_url"] = html_url
-    if latest <= _parse_version(VERSION):
+    if latest <= current_tuple:
         return data  # sudah terbaru; downgrade/sama tidak ditawarkan
     asset_name = "Pemasang-Tema-GRUB-%s-x86_64.AppImage" % latest_str
     assets = release.get("assets") if isinstance(
@@ -2666,21 +2860,13 @@ def update_check_data(opener=None):
     if sha_asset is not None:
         sha_url = str(sha_asset.get("browser_download_url") or "")
         if _valid_release_asset_url(sha_url, asset_name + ".sha256"):
-            try:
-                resp = _open_update_url(sha_url, opener=opener, timeout=20)
-                try:
-                    text = _read_limited(resp, 64 * 1024).decode(
-                        "utf-8", "replace")
-                finally:
-                    resp.close()
-                m = re.search(r"\b([0-9A-Fa-f]{64})\b", text)
-                if m:
-                    data["sha256"] = m.group(1).lower()
-                    data["sha256_source"] = "sha256-asset"
-                    data["can_install"] = True
-                    return data
-            except (OSError, Fail):
-                pass
+            digest, _problem = _fetch_sha256_asset(
+                sha_url, asset_name, opener=opener)
+            if digest is not None:
+                data["sha256"] = digest
+                data["sha256_source"] = "sha256-asset"
+                data["can_install"] = True
+                return data
     data["error"] = ("Rilis %s tidak menyertakan SHA-256 (digest API "
                      "maupun berkas .sha256), jadi pembaruan tidak "
                      "dipasang otomatis. Unduh manual dari %s dan "
@@ -2728,10 +2914,12 @@ def _download_verified(data, target_dir, opener=None):
                 os.fsync(f.fileno())
         finally:
             resp.close()
-        if total != data["size"]:
+        if data.get("size") is not None and total != data["size"]:
             raise Fail("Ukuran unduhan (%d byte) tidak sama dengan yang "
                        "diumumkan rilis (%d byte); ditolak."
                        % (total, data["size"]))
+        if total <= 0:
+            raise Fail("Unduhan pembaruan kosong; ditolak.")
         if digest.hexdigest() != data["sha256"]:
             raise Fail("SHA-256 unduhan tidak cocok dengan rilis; "
                        "berkas ditolak dan versi lama tetap utuh.")
@@ -2781,8 +2969,8 @@ def perform_update(opener=None, confirm=None):
     if not os.path.isdir(target_dir) or not os.access(target_dir, os.W_OK):
         raise Fail("Folder %s tidak dapat ditulis; pembaruan dibatalkan."
                    % target_dir)
-    out("Mengunduh %s (%.1f MB, unduhan penuh)..."
-        % (data["asset_name"], data["size"] / (1024 * 1024)))
+    out("Mengunduh %s (%s, unduhan penuh)..."
+        % (data["asset_name"], _size_text(data.get("size"))))
     tmp = _download_verified(data, target_dir, opener=opener)
     backup = None
     try:
@@ -2831,8 +3019,8 @@ def cmd_update(a):
         confirm = None
     elif sys.stdin.isatty():
         def confirm(data):
-            out("Versi baru %s tersedia (%.1f MB). Versi sekarang %s."
-                % (data["latest"], data["size"] / (1024 * 1024), VERSION))
+            out("Versi baru %s tersedia (%s). Versi sekarang %s."
+                % (data["latest"], _size_text(data.get("size")), VERSION))
             if data["notes"]:
                 out(data["notes"])
             answer = input("Unduh & perbarui sekarang? [y/N] ")
@@ -4143,16 +4331,26 @@ def run_gui():
 
             def done(data):
                 if not data or "current" not in data:
+                    # Tampilkan penyebab asli bila ada; jangan tutupi
+                    # dengan pesan generik "periksa koneksi".
+                    detail = ""
+                    if isinstance(data, dict) and data.get("error"):
+                        detail = _sanitize_notes(
+                            str(data["error"]))[:400]
                     self.update_status.set_text(
-                        "Tidak dapat memeriksa pembaruan. Periksa "
-                        "koneksi internet, lalu coba lagi.")
+                        detail or
+                        "Pemeriksaan pembaruan tidak menghasilkan "
+                        "jawaban (proses pemeriksa gagal atau "
+                        "kehabisan waktu). Coba lagi; bila berulang, "
+                        "jalankan perintah update-check dari terminal "
+                        "untuk melihat penyebabnya.")
                     return
                 if data.get("available"):
-                    size_mb = (data.get("size") or 0) / (1024 * 1024)
                     self.update_status.set_text(
-                        "Versi baru %s tersedia (unduhan penuh %.1f MB). "
+                        "Versi baru %s tersedia (unduhan penuh %s). "
                         "Versi sekarang %s."
-                        % (data.get("latest"), size_mb,
+                        % (data.get("latest"),
+                           _size_text(data.get("size")),
                            data.get("current")))
                     self.btn_update_download.set_sensitive(
                         bool(data.get("can_install")))
@@ -4284,8 +4482,12 @@ def run_gui():
                     r = subprocess.run(cmd, capture_output=True, text=True,
                                        errors="replace", timeout=timeout)
                     data = _parse_json_output(r.stdout)
-                except Exception:
-                    data = None
+                    if data is None and (r.stderr or "").strip():
+                        data = {"error": _sanitize_notes(
+                            r.stderr.strip().splitlines()[-1])[:400]}
+                except Exception as e:
+                    data = {"error": _sanitize_notes(
+                        "%s: %s" % (type(e).__name__, e))[:400]}
                 GLib.idle_add(cb, data)
             threading.Thread(target=work, daemon=True).start()
 

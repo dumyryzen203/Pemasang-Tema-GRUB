@@ -1,4 +1,4 @@
-# Pemasang Tema GRUB 1.2.0
+# Pemasang Tema GRUB 1.2.1
 
 > **Peringatan — gunakan atas risiko Anda sendiri.**
 > Aplikasi ini mengubah konfigurasi boot (`/etc/default/grub`,
@@ -23,7 +23,7 @@ sebelum setiap perubahan konfigurasi boot.
 
 1. Beri izin eksekusi: klik kanan berkas AppImage → Properti → Izin →
    centang "Izinkan menjalankan berkas sebagai program"
-   (atau `chmod +x Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage`).
+   (atau `chmod +x Pemasang-Tema-GRUB-1.2.1-x86_64.AppImage`).
 2. Klik dua kali. Pilih arsip/folder tema, lalu **Pasang tema**.
 3. Kata sandi admin diminta saat perubahan diterapkan. Restart untuk
    melihat tema baru.
@@ -36,7 +36,7 @@ Syarat di komputer:
   menampilkan pesan cara memasangnya.
 - FUSE untuk menjalankan AppImage (sama seperti AppImage lain). Bila
   AppImage tidak bisa jalan karena FUSE, jalankan dari terminal dengan
-  `./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage --appimage-extract-and-run`.
+  `./Pemasang-Tema-GRUB-1.2.1-x86_64.AppImage --appimage-extract-and-run`.
 
 Simpan AppImage di folder yang hanya bisa ditulis akun Anda sendiri
 (misalnya folder Rumah/Downloads milik Anda), bukan folder bersama,
@@ -173,9 +173,19 @@ usb-storage.quirks=0bda:1a2b:i,0bda:a192:i
 Bila ada perbaikan, aplikasi bisa diperbarui dari dalam aplikasi:
 
 - Tab **Pembaruan** → **Periksa pembaruan** memeriksa rilis terbaru di
-  GitHub Releases repo ini. **Tidak ada cek otomatis** saat aplikasi
+  GitHub Releases repo ini lewat dua jalur: API GitHub dulu, lalu feed
+  Atom publik rilis sebagai cadangan. Jalur cadangan ini penting
+  karena API tanpa login dibatasi 60 permintaan/jam per alamat IP —
+  di jaringan bersama/NAT (mis. voucher) batas itu mudah habis dan
+  GitHub menjawab HTTP 403 padahal internet sehat; feed Atom tidak
+  kena batas tersebut. **Tidak ada cek otomatis** saat aplikasi
   dibuka (hemat data, tanpa kejutan); pemeriksaan hanya berjalan saat
-  tombol ditekan.
+  tombol ditekan. Bila kedua jalur gagal, pesan error menyebut
+  penyebab aslinya.
+- Pengguna **1.1.1/1.2.0**: updater versi itu hanya memakai API,
+  jadi bisa gagal memeriksa pembaruan. Pasang **1.2.1 manual sekali**
+  dari berkas rilis; pembaruan berikutnya bisa lewat tombol seperti
+  biasa.
 - Bila versi lebih baru tersedia, ukuran unduhan dan catatan rilis
   ditampilkan, lalu **Unduh & perbarui** mengunduh AppImage utuh
   (sekitar 1 MB, bukan delta), memverifikasi **SHA-256**-nya terhadap
@@ -225,7 +235,7 @@ Bila ada perbaikan, aplikasi bisa diperbarui dari dalam aplikasi:
 Tab **Cadangan** → **Hapus helper admin & hook apt**, atau dari terminal:
 
 ```sh
-./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage uninstall-helper
+./Pemasang-Tema-GRUB-1.2.1-x86_64.AppImage uninstall-helper
 ```
 
 Tema, cadangan, pengaturan urutan menu, dan entri penyelamat tidak
@@ -237,21 +247,21 @@ Untuk mengembalikan GRUB ke tampilan bawaan, gunakan tab Cadangan →
 ## Mode terminal
 
 ```sh
-./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage --help
-./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage install tema.tar.gz
-./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage list
-./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage entries
-./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage set-order --data '{"order":[],"hidden":[],"renames":{}}'
-./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage reset-order
-./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage backup
-./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage restore ID-CADANGAN
-./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage reset
-./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage rescue-status
-./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage rescue-install [--hotkey-g g] [--hotkey-t t] [--hotkey-r r]
-./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage rescue-remove
-./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage usb-cd-ignore [--off]
-./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage update-check
-./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage update [--yes]
+./Pemasang-Tema-GRUB-1.2.1-x86_64.AppImage --help
+./Pemasang-Tema-GRUB-1.2.1-x86_64.AppImage install tema.tar.gz
+./Pemasang-Tema-GRUB-1.2.1-x86_64.AppImage list
+./Pemasang-Tema-GRUB-1.2.1-x86_64.AppImage entries
+./Pemasang-Tema-GRUB-1.2.1-x86_64.AppImage set-order --data '{"order":[],"hidden":[],"renames":{}}'
+./Pemasang-Tema-GRUB-1.2.1-x86_64.AppImage reset-order
+./Pemasang-Tema-GRUB-1.2.1-x86_64.AppImage backup
+./Pemasang-Tema-GRUB-1.2.1-x86_64.AppImage restore ID-CADANGAN
+./Pemasang-Tema-GRUB-1.2.1-x86_64.AppImage reset
+./Pemasang-Tema-GRUB-1.2.1-x86_64.AppImage rescue-status
+./Pemasang-Tema-GRUB-1.2.1-x86_64.AppImage rescue-install [--hotkey-g g] [--hotkey-t t] [--hotkey-r r]
+./Pemasang-Tema-GRUB-1.2.1-x86_64.AppImage rescue-remove
+./Pemasang-Tema-GRUB-1.2.1-x86_64.AppImage usb-cd-ignore [--off]
+./Pemasang-Tema-GRUB-1.2.1-x86_64.AppImage update-check
+./Pemasang-Tema-GRUB-1.2.1-x86_64.AppImage update [--yes]
 ```
 
 Perintah yang mengubah konfigurasi boot meminta hak admin sendiri
