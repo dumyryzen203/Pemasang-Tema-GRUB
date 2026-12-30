@@ -68,7 +68,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 
 APP = "Pemasang Tema GRUB"
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 # Awalan path sistem. Sengaja TIDAK diambil dari environment: proses root tidak
 # boleh diarahkan ke folder lain oleh variabel lingkungan. Uji otomatis
 # mengganti konstanta ini langsung di modul (monkeypatch), bukan lewat env.
@@ -4460,6 +4460,11 @@ def run_gui():
 
         def run_json(self, argv, root, cb, timeout=30):
             def work():
+                # Nama berbeda dari parameter timeout: menugaskan
+                # 'timeout' di cabang root membuat Python menganggapnya
+                # variabel lokal work() dan jalur non-root crash
+                # UnboundLocalError (bug 1.2.1, tab Pembaruan).
+                eff_timeout = timeout
                 try:
                     if root:
                         cmd = _privileged_command(argv, script)
@@ -4476,11 +4481,12 @@ def run_gui():
                                     if os.path.isfile("/usr/bin/python3") \
                                     else sys.executable
                                 cmd = [pkexec, python, script] + argv
-                        timeout = 300  # beri waktu mengetik kata sandi
+                        eff_timeout = 300  # beri waktu mengetik kata sandi
                     else:
                         cmd = [sys.executable, script] + argv
                     r = subprocess.run(cmd, capture_output=True, text=True,
-                                       errors="replace", timeout=timeout)
+                                       errors="replace",
+                                       timeout=eff_timeout)
                     data = _parse_json_output(r.stdout)
                     if data is None and (r.stderr or "").strip():
                         data = {"error": _sanitize_notes(

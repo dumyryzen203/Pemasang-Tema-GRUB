@@ -2198,5 +2198,59 @@ class TestAudit121(Sandbox):
         self.assertIn("tema-zip", buf.getvalue())
 
 
+class TestRunJsonRegression122(Sandbox):
+    """Regresi 1.2.2: work() run_json jalur non-root crash
+    UnboundLocalError 'timeout' karena cabang root menugaskan nama yang
+    sama dengan parameter run_json. Tes ini mengeksekusi work() asli
+    secara sinkron (Thread diganti eksekutor langsung, subprocess.run
+    dimock, GLib.idle_add stub sinkron) — bukan mengganti run_json."""
+
+    def test_run_json_nonroot_and_root_execute_work(self):
+        import subprocess
+        import threading
+        gtk = _install_gtk_stub()
+        self.assertEqual(gti.run_gui(), 0)
+        win = gtk.Window.instances[-1]
+        time.sleep(0.3)  # thread refresh konstruksi selesai
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append((list(cmd), kw.get("timeout")))
+            return types.SimpleNamespace(
+                stdout='{"current": "1.2.2", "available": false}',
+                stderr="", returncode=0)
+
+        class SyncThread:
+            def __init__(self, target=None, daemon=None):
+                self._target = target
+
+            def start(self):
+                self._target()
+
+        saved_run = subprocess.run
+        saved_thread = threading.Thread
+        saved_priv = gti._privileged_command
+        subprocess.run = fake_run
+        threading.Thread = SyncThread
+        gti._privileged_command = lambda argv, script=None: ["/bin/true"]
+        try:
+            got = []
+            win.run_json(["update-check"], False, got.append, timeout=90)
+            self.assertEqual(got, [{"current": "1.2.2",
+                                    "available": False}])
+            self.assertEqual(calls[-1][0][-1], "update-check")
+            self.assertEqual(calls[-1][1], 90)
+            got_root = []
+            win.run_json(["entries"], True, got_root.append)
+            self.assertEqual(got_root, [{"current": "1.2.2",
+                                         "available": False}])
+            self.assertEqual(calls[-1][0], ["/bin/true"])
+            self.assertEqual(calls[-1][1], 300)
+        finally:
+            subprocess.run = saved_run
+            threading.Thread = saved_thread
+            gti._privileged_command = saved_priv
+
+
 if __name__ == "__main__":
     unittest.main()
