@@ -28,11 +28,20 @@ Yang dilakukan saat install:
 
 Fitur tambahan:
   * Urutan & penyembunyian entri menu boot (seperti Grub Customizer).
+  * Entri Penyelamat hotkey di menu GRUB (blok berpenanda di
+    /etc/grub.d/40_custom): G = boot normal tampilan polos
+    (gfxpayload=text), T = mode teks TTY anti-blank
+    (nomodeset + multi-user.target), R = muat ulang menu GRUB.
+    Hotkey hanya bekerja saat menu/hitung mundur GRUB tampil; di prompt
+    grub> tetap perlu perintah manual / mencabut USB yang mengganggu.
   * Cadangan otomatis sebelum setiap perubahan (/var/backups/grub-theme-installer),
     pemulihan cadangan, dan reset ke tampilan bawaan.
 
   python3 grub-theme-installer.py entries | set-order --data JSON | reset-order | reapply
   python3 grub-theme-installer.py backup | backups | restore ID | delete-backup ID | reset
+  python3 grub-theme-installer.py rescue-status | rescue-install [--hotkey-g G]
+                   [--hotkey-t T] [--hotkey-r R] | rescue-remove
+  python3 grub-theme-installer.py usb-cd-ignore [--off]
 
 Versi AppImage menjalankan perintah admin dengan memanggil berkas AppImage
 itu sendiri lewat pkexec (bukan berkas di mount FUSE sementara), karena mount
@@ -50,10 +59,13 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import zipfile
 
 APP = "Pemasang Tema GRUB"
-VERSION = "1.0.1"
+VERSION = "1.1.1"
 # Awalan path sistem. Sengaja TIDAK diambil dari environment: proses root tidak
 # boleh diarahkan ke folder lain oleh variabel lingkungan. Uji otomatis
 # mengganti konstanta ini langsung di modul (monkeypatch), bukan lewat env.
@@ -68,6 +80,17 @@ POLICY_FILE = ROOT + "/usr/share/polkit-1/actions/com.github.dumyryzen203.grub-t
 POLICY_ACTION = "com.github.dumyryzen203.grub-theme-installer"
 LOG_FILE = ROOT + "/var/log/grub-theme-installer.log"
 APT_HOOK = ROOT + "/etc/apt/apt.conf.d/99-grub-theme-installer"
+CUSTOM_40 = ROOT + "/etc/grub.d/40_custom"
+# Entri Penyelamat: id stabil agar urutan/sembunyi/hook bisa mengenalinya.
+RESCUE_IDS = ("gti-penyelamat-g", "gti-penyelamat-t", "gti-penyelamat-r")
+RESCUE_BEGIN = "# >>> Pemasang Tema GRUB: entri penyelamat (jangan edit blok ini) >>>"
+RESCUE_END = "# <<< Pemasang Tema GRUB: akhir entri penyelamat <<<"
+# Abaikan mode CD driver adapter WiFi USB Realtek (0bda:1a2b / 0bda:a192):
+# quirk :i membuat usb-storage tidak mengambil mode CD/storage-nya,
+# sehingga boot tidak tertahan dan usb_modeswitch bisa beralih ke WiFi.
+# Mode WiFi dan flashdisk lain tidak terpengaruh.
+USB_CD_QUIRKS = ("0bda:1a2b:i", "0bda:a192:i")
+USB_CD_PARAM = "usb-storage.quirks=" + ",".join(USB_CD_QUIRKS)
 MAX_AUTO_BACKUPS = 20
 # Batas anti arsip-bom / pengisian disk. Tema GRUB wajar jauh di bawah ini.
 MAX_ARCHIVE_FILES = 10000
@@ -648,7 +671,14 @@ def _backup_meta(bid):
             "time": str(m.get("time", ""))[:40],
             "kind": m.get("kind") if m.get("kind") in ("auto", "manual", "original") else "auto",
             "reason": str(m.get("reason", ""))[:200],
-            "has_themes": bool(m.get("has_themes"))}
+            "has_themes": bool(m.get("has_themes")),
+            # Cadangan lama (sebelum 1.1.0) tidak punya penanda 40_custom:
+            # None berarti "tidak diketahui", restore tidak menyentuhnya.
+            "has_custom40": (bool(m["has_custom40"])
+                             if isinstance(m.get("has_custom40"), bool) else None),
+            "custom40_mode": (m["custom40_mode"]
+                              if isinstance(m.get("custom40_mode"), int)
+                              and 0 <= m["custom40_mode"] <= 0o7777 else None)}
     return meta
 
 
@@ -708,6 +738,13 @@ def make_backup(reason, kind="auto", keep=()):
     _ensure_dir(BACKUP_DIR, mode=0o700, secure=True)
     if kind == "auto" and not any(b.get("kind") == "original" for b in list_backups()):
         kind = "original"  # snapshot pertama sebelum aplikasi ini mengubah apa pun
+    if os.path.lexists(CUSTOM_40) and not os.path.isfile(CUSTOM_40):
+        raise Fail("%s ada tetapi bukan berkas biasa; cadangan tidak dapat "
+                   "dibuat dengan aman. Perubahan dibatalkan."
+                   % real_path(CUSTOM_40))
+    has_custom40 = os.path.isfile(CUSTOM_40)
+    custom40_mode = (stat.S_IMODE(os.stat(CUSTOM_40).st_mode)
+                     if has_custom40 else None)
     td = themes_dir()
     has_themes = os.path.isdir(td) and not os.path.islink(td)
     themes_size = _themes_total(td) if has_themes else 0
@@ -733,9 +770,12 @@ def make_backup(reason, kind="auto", keep=()):
     try:
         os.chmod(d, 0o700)
         for src, name in ((DEFAULT_GRUB, "default-grub"), (cfg_path(), "grub.cfg"),
-                          (STATE_FILE, "boot-order.json")):
+                          (STATE_FILE, "boot-order.json"),
+                          (CUSTOM_40, "40_custom")):
             if os.path.isfile(src):
-                _backup_copy(src, os.path.join(d, name))
+                if not _backup_copy(src, os.path.join(d, name)):
+                    raise Fail("Gagal mencadangkan %s. Perubahan dibatalkan."
+                               % real_path(src))
 
         def _tar_filter(info):
             # Hanya folder & berkas biasa; symlink/device/FIFO tidak dicadangkan
@@ -759,7 +799,8 @@ def make_backup(reason, kind="auto", keep=()):
                 raw.flush()
                 os.fsync(raw.fileno())
         meta = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "kind": kind,
-                "reason": reason, "has_themes": has_themes, "version": VERSION}
+                "reason": reason, "has_themes": has_themes, "version": VERSION,
+                "has_custom40": has_custom40, "custom40_mode": custom40_mode}
         _atomic_write(os.path.join(d, "manifest.json"), json.dumps(meta), mode=0o600)
         _fsync_dir(d)
     except BaseException:
@@ -973,7 +1014,9 @@ def apply_state(text, st):
         raise Fail("Tidak ada entri menu di grub.cfg.")
     by = {e["key"]: e for e in ents}
     in_order = set(st["order"])
-    hidden = set(st["hidden"])
+    # Entri Penyelamat tidak pernah disembunyikan, walau pengaturan lama
+    # (atau suntingan manual) memuat id-nya di daftar sembunyi.
+    hidden = set(st["hidden"]) - set(RESCUE_IDS)
     ordered = [by[k] for k in dict.fromkeys(st["order"]) if k in by]
     ordered += [e for e in ents if e["key"] not in in_order]
     vis = [e for e in ordered if e["key"] not in hidden]
@@ -1129,11 +1172,19 @@ def helper_is_current():
         return False
 
 
-def sync_hook(custom):
-    """Pasang/hapus hook apt agar pengaturan menu diterapkan ulang setelah
-    update kernel/GRUB. Kegagalan penerapan ulang dicatat ke log sistem."""
+def _hook_needed():
+    """Hook apt perlu bila urutan menu custom ATAU entri penyelamat
+    terpasang (agar penyelamat dipastikan tetap ada/tampil dan kernel
+    eksplisitnya diperbarui setelah update kernel/GRUB)."""
+    return is_custom(load_state()) or rescue_installed()
+
+
+def sync_hook():
+    """Pasang/hapus hook apt agar pengaturan menu & entri penyelamat
+    diterapkan ulang setelah update kernel/GRUB. Kegagalan penerapan
+    ulang dicatat ke log sistem."""
     apt = os.path.dirname(APT_HOOK)
-    if custom:
+    if _hook_needed():
         if not os.path.isdir(apt):
             out("Catatan: distro ini bukan berbasis apt. Setelah menjalankan "
                 "update-grub/grub-mkconfig sendiri, jalankan: "
@@ -1204,6 +1255,10 @@ def run_update():
     menu bila ada, periksa sintaks, baru pasang secara atomik. Bila gagal di
     tengah jalan, grub.cfg lama tetap utuh."""
     st = load_state()
+    # Blok penyelamat di 40_custom wajib muncul di grub.cfg hasil; bila
+    # tidak (mis. 40_custom tidak executable), gagal SEBELUM memasang cfg
+    # baru agar grub.cfg lama yang masih memuat penyelamat tetap utuh.
+    rescue_keys = _rescue_block_hotkeys_strict()
     mk = _find_tool("grub-mkconfig", "grub2-mkconfig")
     cfg = cfg_path()
     cfg_dir = os.path.dirname(os.path.realpath(cfg)) if os.path.islink(cfg) \
@@ -1212,9 +1267,9 @@ def run_update():
         tool = _find_tool("update-grub")
         if not tool:
             raise Fail("Perintah update-grub / grub-mkconfig tidak ditemukan.")
-        if is_custom(st):
-            raise Fail("Pengaturan urutan menu butuh grub-mkconfig, "
-                       "tetapi perintah itu tidak ditemukan.")
+        if is_custom(st) or rescue_keys:
+            raise Fail("Pengaturan urutan menu / entri penyelamat butuh "
+                       "grub-mkconfig, tetapi perintah itu tidak ditemukan.")
         _run([tool])
         return
     if not os.path.isdir(cfg_dir):
@@ -1228,20 +1283,1478 @@ def run_update():
         if not _HDR.search(result):
             raise Fail("grub.cfg hasil tidak memuat entri menu; "
                        "grub.cfg lama tidak diubah.")
+        if rescue_keys:
+            _verify_rescue_in_cfg(result, rescue_keys)
         if is_custom(st):
             out("Menerapkan urutan & penyembunyian menu...")
             result = apply_state(result, st)
+            if rescue_keys:
+                _verify_rescue_in_cfg(result, rescue_keys)
         _install_cfg(result, cfg)
     finally:
         if os.path.exists(gen):
             os.remove(gen)
-    if is_custom(st):
+    if is_custom(st) or rescue_keys:
         st["cfg_sha"] = sha(result)
         try:
             save_state(st)
         except (OSError, Fail) as e:
             out("PERINGATAN: grub.cfg sudah dipasang, tetapi pengaturan "
                 "menu gagal disimpan: %s" % e)
+
+
+# ------------------------------------------------------- entri penyelamat
+# Blok menuentry berpenanda di /etc/grub.d/40_custom dengan hotkey:
+#   G = boot normal tampilan polos (gfxpayload=text)
+#   T = mode teks TTY anti-blank (nomodeset + multi-user.target)
+#   R = muat ulang menu GRUB (configfile dicari lewat UUID)
+# Hotkey GRUB bekerja saat menu tampil dan saat hitung mundur
+# GRUB_TIMEOUT_STYLE=hidden/countdown (langsung memboot entri itu).
+# Di prompt grub> hotkey tidak bisa dipakai.
+# Semua deteksi generik dari sistem yang berjalan (os-release, fstab,
+# proc/mounts, grub.cfg, symlink kernel); tidak ada data mesin tertentu
+# yang di-hardcode. Konfigurasi yang tidak bisa dipastikan aman ditolak
+# tanpa mengubah apa pun, bukan ditebak.
+
+_UUID_RE = re.compile(
+    r"^(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-"
+    r"[0-9A-Fa-f]{12}|[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4})$")
+_HOTKEY_RE = re.compile(r"--hotkey[= ]\s*['\"]?([A-Za-z0-9])")
+_MODULE_RE = re.compile(r"^[a-z0-9_]+$")
+
+
+def _read_optional(path):
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _custom40_snapshot():
+    """Keadaan 40_custom saat ini untuk transaksi/rollback persis."""
+    if not os.path.lexists(CUSTOM_40):
+        return {"exists": False, "text": None, "mode": None,
+                "executable": False}
+    if not os.path.isfile(CUSTOM_40):
+        raise Fail("%s ada tetapi bukan berkas biasa; tidak diubah."
+                   % real_path(CUSTOM_40))
+    text = _read_optional(CUSTOM_40)
+    if text is None:
+        raise Fail("%s tidak dapat dibaca; tidak diubah."
+                   % real_path(CUSTOM_40))
+    mode = stat.S_IMODE(os.stat(CUSTOM_40).st_mode)
+    return {"exists": True, "text": text, "mode": mode,
+            "executable": bool(mode & 0o111)}
+
+
+def _rescue_span(lines):
+    """(awal, akhir) indeks baris blok penyelamat, atau None.
+
+    Penanda tidak berpasangan/duplikat = Fail: blok seperti itu tidak
+    boleh ditebak batasnya karena entri pengguna bisa ikut terhapus."""
+    begins = [i for i, l in enumerate(lines) if l.strip() == RESCUE_BEGIN]
+    ends = [i for i, l in enumerate(lines) if l.strip() == RESCUE_END]
+    if not begins and not ends:
+        return None
+    if len(begins) != 1 or len(ends) != 1 or ends[0] < begins[0]:
+        raise Fail("Penanda blok entri penyelamat di %s tidak berpasangan "
+                   "atau duplikat. Periksa berkas itu manual; tidak ada "
+                   "yang diubah." % real_path(CUSTOM_40))
+    return begins[0], ends[0]
+
+
+def _validate_custom40(text):
+    """Pastikan 40_custom pola tail standar; kembalikan span blok/None.
+
+    Berkas kosong boleh diisi header standar. Berkas berisi yang bukan
+    pola `exec tail -n +3 $0` adalah skrip shell sungguhan: menolak
+    menyentuhnya agar logika pengguna tidak rusak."""
+    if not text.strip():
+        return None
+    lines = text.splitlines()
+    head = [l.strip() for l in lines[:2]]
+    if (len(head) < 2 or head[0] not in ("#!/bin/sh", "#!/bin/sh -e")
+            or head[1] not in ("exec tail -n +3 $0",
+                               'exec tail -n +3 "$0"')):
+        raise Fail("%s bukan pola standar 40_custom (header "
+                   "'exec tail -n +3 $0' tidak ditemukan), jadi mungkin "
+                   "skrip shell buatan sendiri. Demi keamanan tidak "
+                   "diubah; tambahkan entri penyelamat manual atau "
+                   "kembalikan ke pola standar dulu."
+                   % real_path(CUSTOM_40))
+    return _rescue_span(lines)
+
+
+def _strip_rescue_block(text):
+    """Teks 40_custom tanpa blok penyelamat (entri pengguna dipertahankan)."""
+    span = _validate_custom40(text)
+    if span is None:
+        return text
+    lines = text.splitlines(keepends=True)
+    kept = lines[:span[0]] + lines[span[1] + 1:]
+    return "".join(kept)
+
+
+def _custom40_base(snapshot):
+    """Teks dasar 40_custom (header + entri pengguna) tanpa blok lama."""
+    if not snapshot["exists"] or not snapshot["text"].strip():
+        return ("#!/bin/sh\n"
+                "exec tail -n +3 $0\n"
+                "# Berkas ini memudahkan penambahan entri menu custom.\n"
+                "# Ketik entri menu di bawah baris ini.\n")
+    return _strip_rescue_block(snapshot["text"])
+
+
+def _custom40_has_user_entries(base_text):
+    lines = base_text.splitlines()[2:]
+    return any(l.strip() and not l.strip().startswith("#") for l in lines)
+
+
+def _write_custom40(text, force_exec=False, exact_mode=None):
+    """Tulis 40_custom atomik (mode/pemilik lama dipertahankan)."""
+    _ensure_dir(os.path.dirname(CUSTOM_40))
+    _atomic_write(CUSTOM_40, text, mode=0o755, preserve=True)
+    target = os.path.realpath(CUSTOM_40) if os.path.islink(CUSTOM_40) \
+        else CUSTOM_40
+    try:
+        mode = stat.S_IMODE(os.stat(target).st_mode)
+        if exact_mode is not None:
+            os.chmod(target, exact_mode)
+        elif force_exec and not mode & 0o111:
+            os.chmod(target, mode | 0o111)
+    except OSError:
+        pass
+
+
+def _restore_custom40_snapshot(snapshot):
+    if not snapshot["exists"]:
+        if os.path.lexists(CUSTOM_40):
+            os.remove(CUSTOM_40)
+    else:
+        _write_custom40(snapshot["text"], exact_mode=snapshot["mode"])
+
+
+def rescue_installed():
+    text = _read_optional(CUSTOM_40)
+    return bool(text and RESCUE_BEGIN in text)
+
+
+def _parse_rescue_entries(text):
+    """[{id, hotkey, title}] dari baris menuentry ber-id penyelamat."""
+    found = []
+    for line in (text or "").splitlines():
+        m = re.match(r"^[ \t]*menuentry\s+(?:'([^']*)'|\"([^\"]*)\"|(\S+))",
+                     line)
+        if not m:
+            continue
+        idm = _ID.search(line)
+        if not idm or idm.group(1) not in RESCUE_IDS:
+            continue
+        hkm = _HOTKEY_RE.search(line)
+        found.append({"id": idm.group(1),
+                      "hotkey": hkm.group(1).lower() if hkm else None,
+                      "title": m.group(1) or m.group(2) or m.group(3) or ""})
+    return found
+
+
+def _rescue_block_hotkeys_strict():
+    """{'g':..,'t':..,'r':..} bila blok penyelamat ada; None bila tidak.
+
+    Blok rusak/tidak lengkap = Fail (dipakai run_update agar grub.cfg
+    baru tanpa penyelamat tidak pernah dipasang). 40_custom tanpa blok
+    tidak diperiksa polanya di sini, jadi skrip custom pengguna tidak
+    menghalangi operasi tema biasa."""
+    text = _read_optional(CUSTOM_40)
+    if not text or (RESCUE_BEGIN not in text and RESCUE_END not in text):
+        return None
+    span = _validate_custom40(text)
+    block = "\n".join(text.splitlines()[span[0]:span[1] + 1])
+    entries = _parse_rescue_entries(block)
+    by_id = {}
+    for e in entries:
+        if e["id"] in by_id:
+            raise Fail("Entri penyelamat %s duplikat di %s; tidak diubah."
+                       % (e["id"], real_path(CUSTOM_40)))
+        by_id[e["id"]] = e["hotkey"]
+    if set(by_id) != set(RESCUE_IDS) or not all(by_id.values()):
+        raise Fail("Blok entri penyelamat di %s tidak lengkap (harus ada "
+                   "entri G, T, dan R ber-hotkey). Pasang ulang lewat tab "
+                   "Penyelamat; grub.cfg tidak diubah."
+                   % real_path(CUSTOM_40))
+    keys = {"g": by_id[RESCUE_IDS[0]], "t": by_id[RESCUE_IDS[1]],
+            "r": by_id[RESCUE_IDS[2]]}
+    _validate_hotkeys(keys["g"], keys["t"], keys["r"])
+    return keys
+
+
+def _validate_hotkeys(g, t, r):
+    keys = {}
+    for role, value in (("G", g), ("T", t), ("R", r)):
+        v = str(value or "").strip().lower()
+        if not re.match(r"^[a-z0-9]$", v):
+            raise Fail("Hotkey %s harus tepat satu huruf/angka (a-z, 0-9), "
+                       "bukan '%s'." % (role, value))
+        if v in ("e", "c"):
+            raise Fail("Hotkey '%s' tidak boleh dipakai: di menu GRUB, "
+                       "'e' membuka editor entri dan 'c' membuka "
+                       "command-line. Pilih huruf lain." % v)
+        keys[role.lower()] = v
+    if len(set(keys.values())) != 3:
+        raise Fail("Hotkey G, T, dan R harus berbeda satu sama lain.")
+    return keys
+
+
+def _entry_hotkey(entry_text):
+    head = entry_text.split("{", 1)[0]
+    m = _HOTKEY_RE.search(head)
+    return m.group(1).lower() if m else None
+
+
+def _check_hotkey_conflicts(keys, custom_base_text):
+    """Tolak hotkey yang sudah dipakai entri non-penyelamat."""
+    chosen = set(keys.values())
+    cfg_text = _read_optional(cfg_path())
+    if cfg_text:
+        try:
+            ents = [v for k, v in parse_cfg(cfg_text) if k == "entry"]
+        except Fail:
+            ents = []
+        for e in ents:
+            if e["key"] in RESCUE_IDS:
+                continue
+            hk = _entry_hotkey(e["text"])
+            if hk and hk in chosen:
+                raise Fail("Hotkey '%s' sudah dipakai entri menu '%s'. "
+                           "Pilih hotkey lain untuk entri penyelamat."
+                           % (hk, e["title"][:80]))
+    for line in (custom_base_text or "").splitlines():
+        if re.match(r"^[ \t]*(menuentry|submenu)\b", line):
+            m = _HOTKEY_RE.search(line)
+            if m and m.group(1).lower() in chosen:
+                raise Fail("Hotkey '%s' sudah dipakai entri custom lain "
+                           "di %s. Pilih hotkey lain."
+                           % (m.group(1).lower(), real_path(CUSTOM_40)))
+
+
+def _verify_rescue_in_cfg(cfg_text, keys):
+    """Pastikan 3 entri penyelamat tampil di grub.cfg dengan hotkey benar."""
+    ents = [v for k, v in parse_cfg(cfg_text) if k == "entry"]
+    for role, rid in zip("gtr", RESCUE_IDS):
+        matches = [e for e in ents
+                   if e["key"] == rid or e["key"].startswith(rid + "#")]
+        if len(matches) != 1 or matches[0]["key"] != rid:
+            raise Fail("Entri penyelamat %s tidak muncul (atau duplikat) "
+                       "di grub.cfg hasil. grub.cfg lama tidak diganti; "
+                       "periksa %s executable dan update-grub berjalan."
+                       % (role.upper(), real_path(CUSTOM_40)))
+        entry = matches[0]
+        if _entry_hotkey(entry["text"]) != keys[role]:
+            raise Fail("Hotkey entri penyelamat %s di grub.cfg hasil "
+                       "tidak sesuai (%s). grub.cfg lama tidak diganti."
+                       % (role.upper(), keys[role]))
+        if "[%s]" % keys[role].upper() not in entry["title"]:
+            raise Fail("Judul entri penyelamat %s di grub.cfg hasil tidak "
+                       "memuat [%s]. grub.cfg lama tidak diganti."
+                       % (role.upper(), keys[role].upper()))
+
+
+# ------------------------------------------------- deteksi sistem generik
+def _sanitize_title(s, fallback="Linux"):
+    s = re.sub(r"[^A-Za-z0-9 .+_-]+", " ", str(s or ""))
+    s = re.sub(r"\s+", " ", s).strip()[:40].strip()
+    return s or fallback
+
+
+def _parse_os_release():
+    text = _read_optional(ROOT + "/etc/os-release") or \
+        _read_optional(ROOT + "/usr/lib/os-release") or ""
+    vals = {}
+    for line in text.splitlines():
+        m = re.match(r"^([A-Z_]+)=(?:\"([^\"]*)\"|'([^']*)'|(.*))$", line)
+        if m:
+            vals[m.group(1)] = m.group(2) or m.group(3) or m.group(4) or ""
+    name = _sanitize_title(vals.get("NAME") or vals.get("PRETTY_NAME"))
+    distro_id = re.sub(r"[^a-z0-9._-]+", "-", (vals.get("ID") or "").lower())
+    distro_id = distro_id.strip("-.")[:32]
+    return name, distro_id
+
+
+def _parse_fstab():
+    """{mountpoint: (spec, fstype, options)} dari etc/fstab."""
+    result = {}
+    for line in (_read_optional(ROOT + "/etc/fstab") or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split()
+        if len(fields) >= 3:
+            result[fields[1]] = (fields[0], fields[2],
+                                 fields[3] if len(fields) > 3 else "")
+    return result
+
+
+def _parse_mounts():
+    """{mountpoint: (device, fstype, options)} dari proc/mounts."""
+    result = {}
+    for line in (_read_optional(ROOT + "/proc/mounts") or "").splitlines():
+        fields = line.split()
+        if len(fields) >= 4:
+            mount = fields[1].replace("\\040", " ")
+            result[mount] = (fields[0], fields[2], fields[3])
+    return result
+
+
+def _uuid_from_spec(spec):
+    if spec and spec.startswith("UUID="):
+        uuid = spec[5:].strip().strip('"')
+        if _UUID_RE.match(uuid):
+            return uuid
+    return None
+
+
+def _blkid_uuid(device):
+    """UUID lewat blkid; hanya di sistem sungguhan (ROOT kosong)."""
+    if ROOT or not device or not device.startswith("/dev/"):
+        return None
+    tool = _find_tool("blkid")
+    if not tool:
+        return None
+    try:
+        r = subprocess.run([tool, "-s", "UUID", "-o", "value", device],
+                           capture_output=True, text=True, errors="replace",
+                           timeout=15, env=_safe_env())
+    except (OSError, subprocess.SubprocessError):
+        return None
+    uuid = (r.stdout or "").strip()
+    return uuid if r.returncode == 0 and _UUID_RE.match(uuid) else None
+
+
+def _version_key(version):
+    return [int(p) if p.isdigit() else p
+            for p in re.split(r"(\d+)", version)]
+
+
+def _kernel_pairs(boot_dir):
+    """[(versi, nama_kernel, nama_initrd)] berpasangan di folder boot."""
+    try:
+        names = os.listdir(boot_dir)
+    except OSError:
+        return []
+    pairs = []
+    for name in names:
+        if not name.startswith("vmlinuz-") or name.endswith(".old"):
+            continue
+        version = name[len("vmlinuz-"):]
+        if not re.match(r"^[A-Za-z0-9._+-]+$", version):
+            continue
+        for initrd in ("initrd.img-" + version,
+                       "initramfs-" + version + ".img",
+                       "initrd-" + version + ".img"):
+            if initrd in names and os.path.isfile(
+                    os.path.join(boot_dir, name)) and os.path.isfile(
+                    os.path.join(boot_dir, initrd)):
+                pairs.append((version, name, initrd))
+                break
+    pairs.sort(key=lambda p: _version_key(p[0]))
+    return pairs
+
+
+def _symlink_pair(directory):
+    kernel = os.path.join(directory, "vmlinuz")
+    initrd = os.path.join(directory, "initrd.img")
+    return (os.path.islink(kernel) and os.path.islink(initrd)
+            and os.path.exists(kernel) and os.path.exists(initrd))
+
+
+def _subvol_of(options):
+    for opt in (options or "").split(","):
+        if opt.startswith("subvol="):
+            value = opt[len("subvol="):].strip()
+            if value in ("", "/"):
+                return None
+            if not re.match(r"^/?[A-Za-z0-9_@][A-Za-z0-9_@./-]*$", value) \
+                    or ".." in value.split("/"):
+                raise Fail("Subvolume btrfs '%s' tidak dapat dipakai "
+                           "dengan aman di entri penyelamat." % value[:60])
+            return value.strip("/")
+    return None
+
+
+def _sanitize_cmdline(value):
+    """Token cmdline yang aman ditulis ke grub.cfg, atau None bila ada
+    karakter shell/kutipan yang tidak aman."""
+    if value is None:
+        return []
+    if not re.match(r"^[A-Za-z0-9 _.,:=/+@%-]*$", value):
+        return None
+    tokens = []
+    for tok in value.split():
+        if tok.startswith("root=") or tok.startswith("initrd="):
+            continue  # root= ditentukan aplikasi dari UUID terdeteksi
+        tokens.append(tok)
+    return tokens
+
+
+def _detect_rescue():
+    """Deteksi generik untuk entri penyelamat. Fail = tidak didukung
+    aman; alasannya polos dan tidak ada yang diubah pemanggil."""
+    warnings = []
+    distro, distro_id = _parse_os_release()
+    fstab = _parse_fstab()
+    mounts = _parse_mounts()
+    root_mount = mounts.get("/")
+    boot_mount = mounts.get("/boot")
+    if mounts and "/boot" in fstab and not boot_mount:
+        raise Fail("Partisi /boot ada di fstab tetapi sedang tidak "
+                   "terpasang (mount). Pasang dulu, lalu coba lagi; "
+                   "entri penyelamat tidak dibuat agar tidak salah path.")
+    boot_separate = bool(boot_mount or "/boot" in fstab)
+    root_fstype = (root_mount[1] if root_mount else
+                   fstab.get("/", ("", "", ""))[1])
+    boot_fstype = (boot_mount[1] if boot_mount else
+                   fstab.get("/boot", ("", "", ""))[1] or root_fstype)
+    root_device = root_mount[0] if root_mount else fstab.get("/", ("",))[0]
+    if boot_fstype == "crypto_LUKS":
+        raise Fail("Partisi /boot terenkripsi (LUKS). Entri penyelamat "
+                   "otomatis tidak didukung untuk konfigurasi ini.")
+    if (root_fstype == "crypto_LUKS"
+            or str(root_device).startswith("/dev/mapper/")) \
+            and not boot_separate:
+        raise Fail("Root terenkripsi (LUKS) tanpa partisi /boot terpisah "
+                   "yang jelas. Entri penyelamat otomatis tidak "
+                   "didukung; jangan menebak konfigurasi boot enkripsi.")
+    if root_fstype in ("zfs", "overlay", "squashfs", "tmpfs", "ramfs") \
+            or boot_fstype == "zfs":
+        raise Fail("Filesystem %s tidak didukung entri penyelamat "
+                   "otomatis." % (root_fstype or boot_fstype or "?"))
+
+    cfg_text = _read_optional(cfg_path()) or ""
+    cfg_root_uuid = None
+    m = re.search(r"\broot=UUID=([0-9A-Fa-f-]+)", cfg_text)
+    if m and _UUID_RE.match(m.group(1)):
+        cfg_root_uuid = m.group(1)
+    cfg_search_uuid = None
+    m = re.search(r"search[^\n]*--fs-uuid[^\n]*?\s([0-9A-Fa-f-]{9,})\s*$",
+                  cfg_text, re.M)
+    if m and _UUID_RE.match(m.group(1)):
+        cfg_search_uuid = m.group(1)
+
+    root_uuid = (_uuid_from_spec(fstab.get("/", ("",))[0]) or cfg_root_uuid
+                 or _blkid_uuid(root_mount[0] if root_mount else None))
+    if not root_uuid:
+        raise Fail("UUID filesystem root tidak ditemukan (fstab/grub.cfg/"
+                   "blkid). Entri penyelamat tidak dibuat agar tidak "
+                   "salah boot.")
+    if boot_separate:
+        boot_uuid = (_uuid_from_spec(fstab.get("/boot", ("",))[0])
+                     or cfg_search_uuid
+                     or _blkid_uuid(boot_mount[0] if boot_mount else None))
+        if not boot_uuid:
+            raise Fail("UUID filesystem /boot terpisah tidak ditemukan. "
+                       "Entri penyelamat tidak dibuat agar tidak salah "
+                       "boot.")
+    else:
+        boot_uuid = root_uuid
+
+    boot_dir = ROOT + "/boot"
+    pairs = _kernel_pairs(boot_dir)
+    kernel_explicit = False
+    kernel_version = None
+    if boot_separate:
+        if _symlink_pair(boot_dir):
+            kernel_path, initrd_path = "/vmlinuz", "/initrd.img"
+        elif pairs:
+            kernel_version, kname, iname = pairs[-1]
+            kernel_path, initrd_path = "/" + kname, "/" + iname
+            kernel_explicit = True
+        else:
+            raise Fail("Kernel/initrd berpasangan tidak ditemukan di "
+                       "/boot terpisah. Entri penyelamat tidak dibuat.")
+    else:
+        if _symlink_pair(ROOT or "/"):
+            kernel_path, initrd_path = "/vmlinuz", "/initrd.img"
+        elif pairs:
+            kernel_version, kname, iname = pairs[-1]
+            kernel_path = "/boot/" + kname
+            initrd_path = "/boot/" + iname
+            kernel_explicit = True
+        else:
+            raise Fail("Symlink /vmlinuz + /initrd.img tidak ada dan "
+                       "kernel/initrd berpasangan tidak ditemukan di "
+                       "/boot. Entri penyelamat tidak dibuat.")
+    if kernel_explicit:
+        warnings.append(
+            "Symlink kernel terbaru tidak ada, jadi entri penyelamat "
+            "memakai kernel eksplisit %s. Entri bisa basi setelah update "
+            "kernel; hook apt aplikasi akan memperbaruinya, atau pasang "
+            "ulang dari tab Penyelamat." % kernel_version)
+
+    # Prefix path GRUB untuk btrfs subvolume pada filesystem boot.
+    boot_options = (boot_mount[2] if boot_mount else
+                    root_mount[2] if root_mount and not boot_separate else
+                    fstab.get("/boot" if boot_separate else "/",
+                              ("", "", ""))[2])
+    prefix = ""
+    if boot_fstype == "btrfs":
+        subvol = _subvol_of(boot_options)
+        if subvol:
+            prefix = "/" + subvol
+    rootflags = ""
+    if root_fstype == "btrfs":
+        root_subvol = _subvol_of(root_mount[2] if root_mount else
+                                 fstab.get("/", ("", "", ""))[2])
+        if root_subvol:
+            rootflags = " rootflags=subvol=" + root_subvol
+
+    grub_dir = "grub2" if (os.path.isdir(ROOT + "/boot/grub2")
+                           and not os.path.isdir(ROOT + "/boot/grub")) \
+        else "grub"
+    configfile_path = prefix + (("/%s/grub.cfg" % grub_dir) if boot_separate
+                                else ("/boot/%s/grub.cfg" % grub_dir))
+
+    # insmod: salin dari entri linux pertama grub.cfg yang ada (sudah
+    # terbukti cocok dengan mesin ini), atau fallback dari fstype.
+    insmods = []
+    try:
+        ents = [v for k, v in parse_cfg(cfg_text) if k == "entry"] \
+            if cfg_text else []
+    except Fail:
+        ents = []
+    for entry in ents:
+        linux_at = re.search(r"^[ \t]*linux(?:efi)?[ \t]", entry["text"],
+                             re.M)
+        if not linux_at:
+            continue
+        for mod in re.findall(r"^[ \t]*insmod[ \t]+(\S+)[ \t]*$",
+                              entry["text"][:linux_at.start()], re.M):
+            if _MODULE_RE.match(mod) and mod not in insmods:
+                insmods.append(mod)
+        break
+    if not insmods:
+        fsmod = {"ext2": "ext2", "ext3": "ext2", "ext4": "ext2",
+                 "btrfs": "btrfs", "xfs": "xfs", "vfat": "fat",
+                 "fat": "fat", "f2fs": "f2fs"}.get(boot_fstype)
+        if not fsmod:
+            raise Fail("Filesystem boot '%s' tidak dikenal dan grub.cfg "
+                       "tidak memberi contoh insmod. Entri penyelamat "
+                       "tidak dibuat." % (boot_fstype or "?"))
+        insmods = ["part_gpt", "part_msdos", fsmod]
+
+    # Cmdline G dari /etc/default/grub, disanitasi ketat.
+    cmdline_tokens = []
+    try:
+        lines = read_default()
+    except (Fail, OSError):
+        lines = []
+    unsafe = False
+    for key in ("GRUB_CMDLINE_LINUX", "GRUB_CMDLINE_LINUX_DEFAULT"):
+        tokens = _sanitize_cmdline(_var_value(lines, key))
+        if tokens is None:
+            unsafe = True
+            break
+        cmdline_tokens += tokens
+    if unsafe:
+        cmdline_tokens = ["quiet", "splash"]
+        warnings.append(
+            "Parameter boot di /etc/default/grub mengandung karakter "
+            "yang tidak aman disalin otomatis, jadi entri G memakai "
+            "'quiet splash' saja.")
+    text_tokens = [t for t in cmdline_tokens
+                   if t != "quiet" and not t.startswith("splash")
+                   and not t.startswith("systemd.unit=")]
+    if "nomodeset" not in text_tokens:
+        text_tokens.append("nomodeset")
+    text_tokens.append("systemd.unit=multi-user.target")
+
+    classes = []
+    for cls in (distro_id, "gnu-linux", "gnu", "os"):
+        if cls and cls not in classes:
+            classes.append(cls)
+    return {
+        "distro": distro, "distro_id": distro_id, "classes": classes,
+        "root_uuid": root_uuid, "boot_uuid": boot_uuid,
+        "root_fstype": root_fstype, "boot_fstype": boot_fstype,
+        "boot_separate": boot_separate,
+        "kernel_path": prefix + kernel_path,
+        "initrd_path": prefix + initrd_path,
+        "kernel_explicit": kernel_explicit,
+        "kernel_version": kernel_version,
+        "configfile_path": configfile_path,
+        "insmods": insmods, "rootflags": rootflags,
+        "cmdline_g": cmdline_tokens, "cmdline_t": text_tokens,
+        "warnings": warnings,
+    }
+
+
+def _rescue_block(det, keys):
+    class_opts = "".join(" --class %s" % c for c in det["classes"])
+    insmod_lines = "".join("    insmod %s\n" % m for m in det["insmods"])
+    search = ("    search --no-floppy --fs-uuid --set=root %s\n"
+              % det["boot_uuid"])
+    g_args = " ".join(det["cmdline_g"])
+    t_args = " ".join(det["cmdline_t"])
+    root_arg = "root=UUID=%s ro%s" % (det["root_uuid"], det["rootflags"])
+    return (
+        "%s\n"
+        "menuentry \"Penyelamat: %s boot normal tampilan polos [%s]\" "
+        "--hotkey=%s%s --id %s {\n"
+        "%s%s"
+        "    set gfxpayload=text\n"
+        "    linux %s %s%s\n"
+        "    initrd %s\n"
+        "}\n"
+        "menuentry \"Penyelamat: %s mode teks anti-blank [%s]\" "
+        "--hotkey=%s%s --id %s {\n"
+        "%s%s"
+        "    linux %s %s %s\n"
+        "    initrd %s\n"
+        "}\n"
+        "menuentry \"Penyelamat: muat ulang menu GRUB [%s]\" "
+        "--hotkey=%s%s --id %s {\n"
+        "%s%s"
+        "    configfile %s\n"
+        "}\n"
+        "%s\n"
+    ) % (
+        RESCUE_BEGIN,
+        det["distro"], keys["g"].upper(), keys["g"], class_opts,
+        RESCUE_IDS[0], insmod_lines, search, det["kernel_path"], root_arg,
+        (" " + g_args) if g_args else "", det["initrd_path"],
+        det["distro"], keys["t"].upper(), keys["t"], class_opts,
+        RESCUE_IDS[1], insmod_lines, search, det["kernel_path"], root_arg,
+        t_args, det["initrd_path"],
+        keys["r"].upper(), keys["r"], class_opts, RESCUE_IDS[2],
+        insmod_lines, search, det["configfile_path"],
+        RESCUE_END)
+
+
+def _usb_driver_storage_devices():
+    """Perangkat USB mode storage/CD driver (mis. adapter WiFi yang
+    muncul sebagai CD driver) yang bisa menahan boot."""
+    base = ROOT + "/sys/bus/usb/devices"
+    devices = []
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return devices
+    for name in names:
+        product = _read_optional(os.path.join(base, name, "product"))
+        if not product:
+            continue
+        clean = re.sub(r"[^A-Za-z0-9 .+_/-]+", " ", product)
+        clean = re.sub(r"\s+", " ", clean).strip()[:80]
+        if not clean:
+            continue
+        low = clean.lower()
+        flagged = ("driver storage" in low
+                   or ("storage" in low and "driver" in low)
+                   or "cd-rom" in low or "cdrom" in low)
+        devices.append({"name": clean, "driver_storage": bool(flagged)})
+    return devices
+
+
+# -------------------------------------- abaikan mode CD driver WiFi USB
+def _cmdline_raw_values(lines):
+    """Nilai mentah kedua variabel cmdline, divalidasi aman ditulis ulang.
+
+    Nilai di luar regex aman _sanitize_cmdline (mis. $, backtick, kutip
+    di dalam nilai) ditolak: menulis ulang nilai seperti itu bisa
+    mengubah semantik parameter boot pengguna."""
+    values = {}
+    for key in ("GRUB_CMDLINE_LINUX", "GRUB_CMDLINE_LINUX_DEFAULT"):
+        # Baris penugasannya sendiri harus bersih: satu nilai berkutip
+        # utuh atau satu token polos. Bentuk lain (kutip di tengah
+        # nilai, gabungan string shell, perintah tambahan) ditolak
+        # karena nilai hasil parse tidak mencerminkan semantik shell.
+        clean = re.compile(
+            r"^[ \t]*(?:export[ \t]+)?%s="
+            r"(?:\"[^\"]*\"|'[^']*'|[^\s\"'`$;]*)"
+            r"[ \t]*(?:#.*)?$" % re.escape(key))
+        assign = _var_pat(key)
+        for line in lines:
+            if assign.match(line) and not clean.match(line.rstrip("\n")):
+                raise Fail("Baris %s di /etc/default/grub bentuknya "
+                           "tidak sederhana (mis. tanda kutip di dalam "
+                           "nilai), jadi tidak aman ditulis ulang "
+                           "otomatis. Tidak ada yang diubah; periksa "
+                           "baris itu manual." % key)
+        value = _var_value(lines, key)
+        if value is not None and _sanitize_cmdline(value) is None:
+            raise Fail("Nilai %s di /etc/default/grub mengandung "
+                       "karakter yang tidak aman ditulis ulang otomatis "
+                       "(mis. $ atau tanda kutip). Tidak ada yang diubah; "
+                       "periksa baris itu manual." % key)
+        values[key] = value
+    return values
+
+
+def _quirk_entries(value):
+    """Entri usb-storage.quirks dari satu nilai cmdline."""
+    entries = []
+    for tok in (value or "").split():
+        if tok.startswith("usb-storage.quirks="):
+            entries += [e for e in tok.split("=", 1)[1].split(",") if e]
+    return entries
+
+
+def _usb_cd_enabled_in(value):
+    entries = {e.lower() for e in _quirk_entries(value)}
+    return all(q in entries for q in USB_CD_QUIRKS)
+
+
+def usb_cd_ignore_enabled(lines=None):
+    """True bila kedua entri quirk ada di salah satu variabel cmdline."""
+    try:
+        if lines is None:
+            lines = read_default()
+    except (Fail, OSError):
+        return False
+    return any(_usb_cd_enabled_in(_var_value(lines, key))
+               for key in ("GRUB_CMDLINE_LINUX",
+                           "GRUB_CMDLINE_LINUX_DEFAULT"))
+
+
+def _merge_quirk_token(tokens, entries):
+    """Token cmdline tanpa token quirks lama + satu token quirks gabungan
+    di akhir (bila entries tidak kosong)."""
+    kept = [t for t in tokens
+            if not t.startswith("usb-storage.quirks=")]
+    if entries:
+        kept.append("usb-storage.quirks=" + ",".join(entries))
+    return kept
+
+
+def _usb_cd_transform(lines, enable):
+    """(lines_baru, berubah) untuk mengaktifkan/mematikan quirk.
+
+    Aktif: token ditulis ke GRUB_CMDLINE_LINUX_DEFAULT, digabung dengan
+    entri quirk pengguna yang sudah ada di sana (satu token, tanpa
+    duplikat); bila sudah aktif di GRUB_CMDLINE_LINUX tidak diduplikat.
+    Mati: hanya dua entri kita yang dihapus dari kedua variabel, entri
+    quirk lain dipertahankan."""
+    values = _cmdline_raw_values(lines)  # menolak cmdline tidak aman
+    if enable:
+        if any(_usb_cd_enabled_in(values[key]) for key in values):
+            return lines, False
+        tokens = (values["GRUB_CMDLINE_LINUX_DEFAULT"] or "").split()
+        entries = _quirk_entries(values["GRUB_CMDLINE_LINUX_DEFAULT"])
+        seen = {e.lower() for e in entries}
+        for quirk in USB_CD_QUIRKS:
+            if quirk not in seen:
+                entries.append(quirk)
+                seen.add(quirk)
+        new_value = " ".join(_merge_quirk_token(tokens, entries))
+        return set_var(lines, "GRUB_CMDLINE_LINUX_DEFAULT", new_value), True
+    new_lines, changed = lines, False
+    for key in ("GRUB_CMDLINE_LINUX", "GRUB_CMDLINE_LINUX_DEFAULT"):
+        if values[key] is None:
+            continue
+        entries = _quirk_entries(values[key])
+        kept = [e for e in entries if e.lower() not in USB_CD_QUIRKS]
+        if len(kept) == len(entries):
+            continue
+        tokens = values[key].split()
+        new_value = " ".join(_merge_quirk_token(tokens, kept))
+        new_lines = set_var(new_lines, key, new_value)
+        changed = True
+    return new_lines, changed
+
+
+def _cfg_quirk_entries(cfg_text):
+    entries = set()
+    for tok in re.findall(r"usb-storage\.quirks=([A-Za-z0-9:,._+-]+)",
+                          cfg_text or ""):
+        entries.update(e.lower() for e in tok.split(",") if e)
+    return entries
+
+
+def _verify_usb_cd_in_cfg(cfg_text, enable, rescue_keys=None):
+    """Verifikasi token quirk di grub.cfg hasil (dan entri G/T bila ada)."""
+    entries = _cfg_quirk_entries(cfg_text)
+    if enable:
+        missing = [q for q in USB_CD_QUIRKS if q not in entries]
+        if missing:
+            raise Fail("grub.cfg hasil tidak memuat parameter %s; "
+                       "keadaan sebelumnya dikembalikan." % USB_CD_PARAM)
+    else:
+        present = [q for q in USB_CD_QUIRKS if q in entries]
+        if present:
+            raise Fail("grub.cfg hasil masih memuat entri quirk %s; "
+                       "keadaan sebelumnya dikembalikan."
+                       % ", ".join(present))
+    if rescue_keys:
+        ents = {e["key"]: e for e in
+                (v for k, v in parse_cfg(cfg_text) if k == "entry")}
+        for rid in RESCUE_IDS[:2]:  # G dan T membawa cmdline
+            entry = ents.get(rid)
+            if entry is None:
+                raise Fail("Entri penyelamat %s hilang di grub.cfg "
+                           "hasil; keadaan sebelumnya dikembalikan." % rid)
+            found = _cfg_quirk_entries(entry["text"])
+            if enable and not all(q in found for q in USB_CD_QUIRKS):
+                raise Fail("Entri penyelamat %s di grub.cfg hasil tidak "
+                           "memuat parameter abaikan mode CD; keadaan "
+                           "sebelumnya dikembalikan." % rid)
+            if not enable and any(q in found for q in USB_CD_QUIRKS):
+                raise Fail("Entri penyelamat %s di grub.cfg hasil masih "
+                           "memuat parameter abaikan mode CD; keadaan "
+                           "sebelumnya dikembalikan." % rid)
+
+
+def rescue_status_data():
+    data = {"installed": False, "hotkeys": None, "entries_in_cfg": [],
+            "usb_cd_ignore": {"enabled": usb_cd_ignore_enabled(),
+                              "parameter": USB_CD_PARAM},
+            "custom40": {"exists": os.path.isfile(CUSTOM_40),
+                         "executable": bool(
+                             os.path.isfile(CUSTOM_40)
+                             and os.stat(CUSTOM_40).st_mode & 0o111)},
+            "detection": {"supported": False, "error": None,
+                          "warnings": []},
+            "usb_devices": _usb_driver_storage_devices(),
+            "warnings": []}
+    try:
+        keys = _rescue_block_hotkeys_strict()
+        if keys:
+            data["installed"] = True
+            data["hotkeys"] = keys
+    except Fail as e:
+        data["warnings"].append(str(e))
+        data["installed"] = rescue_installed()
+    cfg_text = _read_optional(cfg_path())
+    if cfg_text:
+        present = {e["id"] for e in _parse_rescue_entries(cfg_text)}
+        data["entries_in_cfg"] = [i for i in RESCUE_IDS if i in present]
+    try:
+        det = _detect_rescue()
+        data["detection"] = {
+            "supported": True, "error": None,
+            "distro": det["distro"], "distro_id": det["distro_id"],
+            "boot_separate": det["boot_separate"],
+            "root_fstype": det["root_fstype"],
+            "boot_fstype": det["boot_fstype"],
+            "kernel": det["kernel_path"], "initrd": det["initrd_path"],
+            "kernel_explicit": det["kernel_explicit"],
+            "stale_risk": det["kernel_explicit"],
+            "configfile": det["configfile_path"],
+            "warnings": det["warnings"],
+        }
+        data["warnings"] += det["warnings"]
+    except Fail as e:
+        data["detection"] = {"supported": False, "error": str(e),
+                             "warnings": []}
+    for dev in data["usb_devices"]:
+        if dev["driver_storage"]:
+            data["warnings"].append(
+                "Perangkat USB '%s' terdeteksi mode CD/driver storage. "
+                "Perangkat seperti ini bisa membuat boot tertahan lama "
+                "atau blank; cabut sebelum boot dan colok lagi setelah "
+                "masuk desktop." % dev["name"])
+    return data
+
+
+def cmd_rescue_status(a):
+    print(json.dumps(rescue_status_data()))
+
+
+def _cfg_snapshot():
+    text = _read_optional(cfg_path())
+    return text
+
+
+def _rollback_rescue(snapshot, cfg_text_before):
+    """Kembalikan 40_custom persis semula dan grub.cfg lama bila berubah."""
+    try:
+        _restore_custom40_snapshot(snapshot)
+    except (OSError, Fail) as e:
+        out("PERINGATAN: rollback %s gagal: %s"
+            % (real_path(CUSTOM_40), e))
+    try:
+        current = _read_optional(cfg_path())
+        if cfg_text_before is not None and current != cfg_text_before:
+            _install_cfg(cfg_text_before, cfg_path())
+    except (OSError, Fail) as e:
+        out("PERINGATAN: rollback grub.cfg gagal: %s. Cadangan tersedia "
+            "di tab Cadangan." % e)
+
+
+def _sync_hook_warn(context):
+    try:
+        sync_hook()
+    except (OSError, Fail) as e:
+        out("PERINGATAN: %s selesai, tetapi hook apt gagal diatur (%s). "
+            "Setelah update kernel, jalankan reapply manual."
+            % (context, e))
+
+
+def cmd_rescue_install(a):
+    need_root()
+    keys = _validate_hotkeys(a.hotkey_g, a.hotkey_t, a.hotkey_r)
+    snapshot = _custom40_snapshot()
+    base = _custom40_base(snapshot)  # menolak skrip non-tail / blok rusak
+    det = _detect_rescue()
+    _check_hotkey_conflicts(keys, base)
+    if not _find_tool("grub-mkconfig", "grub2-mkconfig"):
+        raise Fail("Perintah grub-mkconfig tidak ditemukan; entri "
+                   "penyelamat tidak dipasang karena hasilnya tidak "
+                   "bisa diverifikasi.")
+    block = _rescue_block(det, keys)
+    new_text = base if base.endswith("\n\n") else base.rstrip("\n") + "\n\n"
+    new_text += block
+    cfg_before = _cfg_snapshot()
+    if snapshot["exists"] and snapshot["text"] == new_text \
+            and snapshot["executable"] and cfg_before:
+        try:
+            _verify_rescue_in_cfg(cfg_before, keys)
+            out("Entri penyelamat sudah terpasang dan tidak berubah "
+                "(G=%s, T=%s, R=%s)."
+                % (keys["g"], keys["t"], keys["r"]))
+            _sync_hook_warn("Pemeriksaan entri penyelamat")
+            out("SELESAI.")
+            return
+        except Fail:
+            pass  # grub.cfg belum memuatnya; regenerasi di bawah
+    for warning in det["warnings"]:
+        out("PERINGATAN: %s" % warning)
+    for dev in _usb_driver_storage_devices():
+        if dev["driver_storage"]:
+            out("PERINGATAN: perangkat USB '%s' mode CD/driver storage "
+                "terdeteksi. Bila boot tertahan/blank, cabut sebelum "
+                "boot dan colok setelah masuk desktop." % dev["name"])
+    was_inactive_user = (snapshot["exists"] and not snapshot["executable"]
+                         and _custom40_has_user_entries(base))
+    make_backup("pasang entri penyelamat hotkey")
+    wrote = False
+    try:
+        _write_custom40(new_text, force_exec=True)
+        wrote = True
+        if was_inactive_user:
+            out("Catatan: %s sebelumnya tidak executable, jadi entri "
+                "custom lama di dalamnya ikut aktif sekarang."
+                % real_path(CUSTOM_40))
+        run_update()
+        cfg_after = _read_optional(cfg_path()) or ""
+        _verify_rescue_in_cfg(cfg_after, keys)
+    except BaseException:
+        if wrote:
+            _rollback_rescue(snapshot, cfg_before)
+            out("Pemasangan entri penyelamat gagal; keadaan sebelumnya "
+                "dikembalikan.")
+        raise
+    _sync_hook_warn("Pemasangan entri penyelamat")
+    out("")
+    out("SELESAI. Entri penyelamat terpasang di menu GRUB:")
+    out("  [%s] boot normal tampilan polos (gfxpayload=text)"
+        % keys["g"].upper())
+    out("  [%s] mode teks TTY anti-blank (nomodeset + multi-user)"
+        % keys["t"].upper())
+    out("  [%s] muat ulang menu GRUB" % keys["r"].upper())
+    out("Tekan tombol itu saat menu/hitung mundur GRUB tampil. Bila "
+        "sudah jatuh ke prompt grub>, hotkey tidak bekerja: cabut USB "
+        "yang mengganggu atau ketik perintah configfile manual.")
+    out("Restart untuk mengujinya satu per satu.")
+
+
+def cmd_rescue_remove(a):
+    need_root()
+    snapshot = _custom40_snapshot()
+    if not snapshot["exists"] or _validate_custom40(snapshot["text"]) is None:
+        out("Entri penyelamat tidak terpasang; tidak ada yang dihapus.")
+        _sync_hook_warn("Pemeriksaan entri penyelamat")
+        out("SELESAI.")
+        return
+    if not _find_tool("grub-mkconfig", "grub2-mkconfig"):
+        raise Fail("Perintah grub-mkconfig tidak ditemukan; entri "
+                   "penyelamat tidak dihapus karena hasilnya tidak bisa "
+                   "diverifikasi.")
+    base = _strip_rescue_block(snapshot["text"])
+    cfg_before = _cfg_snapshot()
+    make_backup("hapus entri penyelamat hotkey")
+    wrote = False
+    try:
+        _write_custom40(base)  # mode lama dipertahankan
+        wrote = True
+        run_update()
+        cfg_after = _read_optional(cfg_path()) or ""
+        remaining = [e for e in _parse_rescue_entries(cfg_after)]
+        if remaining:
+            raise Fail("Entri penyelamat masih muncul di grub.cfg hasil; "
+                       "keadaan sebelumnya dikembalikan.")
+    except BaseException:
+        if wrote:
+            _rollback_rescue(snapshot, cfg_before)
+            out("Penghapusan entri penyelamat gagal; keadaan sebelumnya "
+                "dikembalikan.")
+        raise
+    _sync_hook_warn("Penghapusan entri penyelamat")
+    out("Entri penyelamat dihapus. Entri custom pengguna lain di %s "
+        "tetap dipertahankan." % real_path(CUSTOM_40))
+    out("SELESAI.")
+
+
+def cmd_usb_cd_ignore(a):
+    """Aktifkan/matikan abaikan mode CD driver WiFi USB Realtek.
+
+    Menulis/menghapus token usb-storage.quirks=0bda:1a2b:i,0bda:a192:i
+    di /etc/default/grub. Bila entri penyelamat terpasang, bloknya
+    diregenerasi dalam transaksi yang sama (hotkey lama dipertahankan)
+    agar entri G/T ikut membawa/menghilangkan parameter itu."""
+    need_root()
+    enable = not getattr(a, "off", False)
+    original_lines = read_default()
+    # Validasi + transformasi dulu: cmdline tidak aman ditolak di sini,
+    # sebelum cadangan/perubahan apa pun.
+    new_lines, changed = _usb_cd_transform(original_lines, enable)
+    snapshot = _custom40_snapshot()
+    rescue_keys = _rescue_block_hotkeys_strict()
+    cfg_before = _cfg_snapshot()
+    if not changed:
+        try:
+            _verify_usb_cd_in_cfg(cfg_before or "", enable, rescue_keys)
+            out("Abaikan mode CD driver WiFi USB sudah %s; tidak ada "
+                "yang diubah." % ("aktif" if enable else "mati"))
+            out("SELESAI.")
+            return
+        except Fail:
+            pass  # /etc/default/grub sudah sesuai, grub.cfg belum; sinkronkan
+    if not _find_tool("grub-mkconfig", "grub2-mkconfig"):
+        raise Fail("Perintah grub-mkconfig tidak ditemukan; pengaturan "
+                   "abaikan mode CD tidak diubah karena hasilnya tidak "
+                   "bisa diverifikasi.")
+    make_backup("aktifkan abaikan mode CD driver WiFi USB" if enable
+                else "matikan abaikan mode CD driver WiFi USB")
+    wrote = False
+    try:
+        write_default(new_lines)
+        wrote = True
+        if rescue_keys:
+            # Deteksi membaca /etc/default/grub yang baru, jadi blok
+            # hasil membawa/menghilangkan parameter sesuai keadaan baru.
+            det = _detect_rescue()
+            base = _custom40_base(snapshot)
+            block = _rescue_block(det, rescue_keys)
+            new_text = base if base.endswith("\n\n") \
+                else base.rstrip("\n") + "\n\n"
+            new_text += block
+            _write_custom40(new_text, force_exec=True)
+        run_update()
+        cfg_after = _read_optional(cfg_path()) or ""
+        _verify_usb_cd_in_cfg(cfg_after, enable, rescue_keys)
+        if rescue_keys:
+            _verify_rescue_in_cfg(cfg_after, rescue_keys)
+    except BaseException:
+        if wrote:
+            try:
+                write_default(original_lines)
+            except OSError:
+                pass
+            _rollback_rescue(snapshot, cfg_before)
+            out("Pengaturan abaikan mode CD driver gagal; keadaan "
+                "sebelumnya dikembalikan.")
+        raise
+    _sync_hook_warn("Pengaturan abaikan mode CD driver")
+    if enable:
+        out("SELESAI. Mode CD driver WiFi USB Realtek sekarang diabaikan "
+            "saat boot (%s)." % USB_CD_PARAM)
+        out("Yang diabaikan hanya mode CD/storage-nya; adapter tetap "
+            "beralih ke mode WiFi dan flashdisk lain tidak terpengaruh.")
+        out("Restart untuk mengujinya dengan adapter tercolok: login "
+            "seharusnya tidak tertahan/blank, dan WiFi muncul setelah "
+            "beralih mode. Bila WiFi tidak muncul, matikan lagi dari "
+            "tombol yang sama di tab Penyelamat.")
+    else:
+        out("SELESAI. Abaikan mode CD driver WiFi USB dimatikan; "
+            "parameter %s dihapus dari konfigurasi boot." % USB_CD_PARAM)
+        out("Restart agar perubahan terasa. Bila boot kembali tertahan "
+            "karena adapter WiFi USB, aktifkan lagi dari tab Penyelamat.")
+
+
+def _rescue_kernel_stale(block_text):
+    """True bila blok memakai kernel eksplisit dan ada pasangan kernel
+    yang lebih baru di /boot."""
+    m = re.search(r"^[ \t]*linux[ \t]+\S*/vmlinuz-([A-Za-z0-9._+-]+)",
+                  block_text or "", re.M)
+    if not m:
+        return False
+    pairs = _kernel_pairs(ROOT + "/boot")
+    return bool(pairs
+                and _version_key(pairs[-1][0]) > _version_key(m.group(1)))
+
+
+
+# ------------------------------------------------------------ pembaruan
+# Pembaruan aplikasi dari GitHub Releases repo publik aplikasi ini.
+# TIDAK ada cek otomatis saat aplikasi dibuka (hemat data, tanpa
+# kejutan): hanya saat pengguna menekan tombol / menjalankan perintah.
+# Unduhan adalah AppImage utuh (bukan delta). Integritas wajib:
+# SHA-256 dari field digest aset API GitHub dan/atau aset .sha256 di
+# rilis yang sama; tanpa keduanya pembaruan TIDAK dipasang. Perintah
+# update berjalan sebagai pengguna biasa (menolak root, tidak pernah
+# lewat pkexec/helper): yang diganti hanya berkas AppImage milik
+# pengguna; helper admin root diperbarui pada aksi admin berikutnya
+# dengan autentikasi seperti biasa.
+# Daftar rilis, bukan /releases/latest: repo juga bisa memuat rilis
+# non-versi (mis. paket aplikasi+tema) yang tidak boleh menghalangi
+# pembaruan. Aplikasi memilih tag versi X.Y.Z tertinggi yang bukan
+# draft/prerelease.
+UPDATE_API_URL = ("https://api.github.com/repos/dumyryzen203/"
+                  "Pemasang-Tema-GRUB/releases?per_page=20")
+UPDATE_RELEASES_URL = ("https://github.com/dumyryzen203/"
+                       "Pemasang-Tema-GRUB/releases")
+_UPDATE_REPO_PATH = "/dumyryzen203/Pemasang-Tema-GRUB/"
+_UPDATE_HOSTS = {"api.github.com", "github.com",
+                 "objects.githubusercontent.com",
+                 "release-assets.githubusercontent.com"}
+MAX_UPDATE_BYTES = 50 * 1024 * 1024
+
+
+def _euid():
+    return os.geteuid()
+
+
+def _parse_version(text):
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)$", str(text or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect hanya https ke host GitHub yang wajar untuk rilis."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme != "https" or parsed.hostname not in _UPDATE_HOSTS:
+            raise urllib.error.URLError(
+                "Redirect pembaruan ke host tidak dikenal ditolak: %s"
+                % (parsed.hostname or "?"))
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_update_url(url, opener=None, timeout=30, accept=None):
+    """Buka URL pembaruan; opener dapat diinject untuk tes (callable
+    (url, timeout) -> response). URL akhir selalu divalidasi."""
+    headers = {"User-Agent": "%s/%s" % (APP.replace(" ", "-"), VERSION)}
+    if accept:
+        headers["Accept"] = accept
+    if opener is not None:
+        resp = opener(url, timeout)
+    else:
+        req = urllib.request.Request(url, headers=headers)
+        opener_obj = urllib.request.build_opener(_SafeRedirectHandler())
+        resp = opener_obj.open(req, timeout=timeout)
+    final = resp.geturl() if hasattr(resp, "geturl") else url
+    parsed = urllib.parse.urlparse(final or "")
+    if parsed.scheme != "https" or parsed.hostname not in _UPDATE_HOSTS:
+        try:
+            resp.close()
+        except Exception:
+            pass
+        raise Fail("URL pembaruan berakhir di host tidak dikenal (%s); "
+                   "ditolak." % (parsed.hostname or "?"))
+    status = getattr(resp, "status", None)
+    if status is None and hasattr(resp, "getcode"):
+        status = resp.getcode()
+    if status and status >= 400:
+        try:
+            resp.close()
+        except Exception:
+            pass
+        raise Fail("Server pembaruan menjawab HTTP %s." % status)
+    return resp
+
+
+def _read_limited(resp, limit):
+    data = resp.read(limit + 1)
+    if len(data) > limit:
+        raise Fail("Data pembaruan terlalu besar; ditolak.")
+    return data
+
+
+def _valid_release_asset_url(url, asset_name):
+    parsed = urllib.parse.urlparse(str(url or ""))
+    return (parsed.scheme == "https" and parsed.hostname == "github.com"
+            and parsed.path.startswith(_UPDATE_REPO_PATH
+                                       + "releases/download/")
+            and parsed.path.endswith("/" + asset_name))
+
+
+def _sanitize_notes(body):
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f<>]", " ", str(body or ""))
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text[:600].strip()
+
+
+def update_check_data(opener=None):
+    """Cek rilis terbaru. Tidak pernah raise untuk kegagalan jaringan:
+    error dilaporkan di field 'error' agar GUI/CLI bisa menampilkannya."""
+    data = {"current": VERSION, "latest": None, "available": False,
+            "size": None, "notes": "", "asset_name": None,
+            "download_url": None, "sha256": None, "sha256_source": None,
+            "can_install": False, "release_url": UPDATE_RELEASES_URL,
+            "error": None}
+    try:
+        resp = _open_update_url(UPDATE_API_URL, opener=opener, timeout=20,
+                                accept="application/vnd.github+json")
+        try:
+            raw = _read_limited(resp, 4 * 1024 * 1024)
+        finally:
+            resp.close()
+        releases = json.loads(raw.decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        data["error"] = ("Belum ada rilis yang diterbitkan di GitHub "
+                         "(HTTP 404)." if e.code == 404 else
+                         "GitHub menjawab HTTP %s saat memeriksa "
+                         "pembaruan." % e.code)
+        return data
+    except (OSError, ValueError, Fail) as e:
+        data["error"] = ("Tidak dapat memeriksa pembaruan: %s. Periksa "
+                         "koneksi internet, lalu coba lagi."
+                         % _sanitize_notes(str(e))[:200])
+        return data
+    if isinstance(releases, dict):
+        releases = [releases]
+    if not isinstance(releases, list):
+        data["error"] = "Jawaban GitHub tidak dikenali."
+        return data
+    # Rilis non-versi (paket tema/aplikasi), draft, dan prerelease
+    # dilewati; yang dipakai tag versi tertinggi.
+    candidates = []
+    for item in releases:
+        if not isinstance(item, dict) or item.get("draft") \
+                or item.get("prerelease"):
+            continue
+        parsed = _parse_version(str(item.get("tag_name") or ""))
+        if parsed is not None:
+            candidates.append((parsed, item))
+    if not candidates:
+        data["error"] = ("Belum ada rilis versi aplikasi (tag vX.Y.Z) "
+                         "di GitHub Releases.")
+        return data
+    latest, release = max(candidates, key=lambda c: c[0])
+    latest_str = "%d.%d.%d" % latest
+    data["latest"] = latest_str
+    data["notes"] = _sanitize_notes(release.get("body"))
+    html_url = str(release.get("html_url") or "")
+    if _valid_release_asset_url(html_url, "") or (
+            urllib.parse.urlparse(html_url).hostname == "github.com"
+            and urllib.parse.urlparse(html_url).path.startswith(
+                _UPDATE_REPO_PATH + "releases/")):
+        data["release_url"] = html_url
+    if latest <= _parse_version(VERSION):
+        return data  # sudah terbaru; downgrade/sama tidak ditawarkan
+    asset_name = "Pemasang-Tema-GRUB-%s-x86_64.AppImage" % latest_str
+    assets = release.get("assets") if isinstance(
+        release.get("assets"), list) else []
+    asset = next((a for a in assets if isinstance(a, dict)
+                  and a.get("name") == asset_name), None)
+    if asset is None:
+        data["error"] = ("Rilis %s ada, tetapi aset %s tidak ditemukan. "
+                         "Unduh manual dari %s"
+                         % (latest_str, asset_name, data["release_url"]))
+        return data
+    download_url = str(asset.get("browser_download_url") or "")
+    if not _valid_release_asset_url(download_url, asset_name):
+        data["error"] = ("URL unduhan aset rilis %s tidak menunjuk repo "
+                         "resmi aplikasi; ditolak demi keamanan."
+                         % latest_str)
+        return data
+    size = asset.get("size")
+    if not isinstance(size, int) or size <= 0 or size > MAX_UPDATE_BYTES:
+        data["error"] = ("Ukuran aset rilis %s tidak wajar; ditolak."
+                         % latest_str)
+        return data
+    data.update({"available": True, "size": size,
+                 "asset_name": asset_name, "download_url": download_url})
+    digest = str(asset.get("digest") or "")
+    m = re.match(r"^sha256:([0-9A-Fa-f]{64})$", digest)
+    if m:
+        data["sha256"] = m.group(1).lower()
+        data["sha256_source"] = "digest"
+        data["can_install"] = True
+        return data
+    sha_asset = next((a for a in assets if isinstance(a, dict)
+                      and a.get("name") == asset_name + ".sha256"), None)
+    if sha_asset is not None:
+        sha_url = str(sha_asset.get("browser_download_url") or "")
+        if _valid_release_asset_url(sha_url, asset_name + ".sha256"):
+            try:
+                resp = _open_update_url(sha_url, opener=opener, timeout=20)
+                try:
+                    text = _read_limited(resp, 64 * 1024).decode(
+                        "utf-8", "replace")
+                finally:
+                    resp.close()
+                m = re.search(r"\b([0-9A-Fa-f]{64})\b", text)
+                if m:
+                    data["sha256"] = m.group(1).lower()
+                    data["sha256_source"] = "sha256-asset"
+                    data["can_install"] = True
+                    return data
+            except (OSError, Fail):
+                pass
+    data["error"] = ("Rilis %s tidak menyertakan SHA-256 (digest API "
+                     "maupun berkas .sha256), jadi pembaruan tidak "
+                     "dipasang otomatis. Unduh manual dari %s dan "
+                     "periksa sendiri." % (latest_str, data["release_url"]))
+    return data
+
+
+def cmd_update_check(a):
+    print(json.dumps(update_check_data()))
+
+
+def _download_verified(data, target_dir, opener=None):
+    """Unduh aset ke berkas sementara di target_dir, verifikasi ukuran,
+    SHA-256, dan magic ELF. Mengembalikan path sementara; pemanggil
+    yang mengganti target secara atomik. Berkas unduhan tidak pernah
+    dieksekusi untuk verifikasi."""
+    fd, tmp = tempfile.mkstemp(dir=target_dir, prefix=".gti-update-",
+                               suffix=".AppImage")
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        resp = _open_update_url(data["download_url"], opener=opener,
+                                timeout=120)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                fd = None
+                first = True
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    if first:
+                        if not chunk.startswith(b"\x7fELF"):
+                            raise Fail("Berkas unduhan bukan AppImage "
+                                       "(magic ELF tidak ada); ditolak.")
+                        first = False
+                    total += len(chunk)
+                    if total > MAX_UPDATE_BYTES:
+                        raise Fail("Unduhan pembaruan melebihi batas "
+                                   "%d MB; ditolak."
+                                   % (MAX_UPDATE_BYTES // (1024 * 1024)))
+                    digest.update(chunk)
+                    f.write(chunk)
+                f.flush()
+                os.fsync(f.fileno())
+        finally:
+            resp.close()
+        if total != data["size"]:
+            raise Fail("Ukuran unduhan (%d byte) tidak sama dengan yang "
+                       "diumumkan rilis (%d byte); ditolak."
+                       % (total, data["size"]))
+        if digest.hexdigest() != data["sha256"]:
+            raise Fail("SHA-256 unduhan tidak cocok dengan rilis; "
+                       "berkas ditolak dan versi lama tetap utuh.")
+        os.chmod(tmp, 0o755)
+        return tmp
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def perform_update(opener=None, confirm=None):
+    """Unduh & pasang pembaruan sebagai pengguna biasa.
+
+    confirm(data) -> bool dipanggil sebelum unduh bila diberikan.
+    Mengembalikan dict hasil. Fail = tidak ada yang diganti."""
+    if _euid() == 0:
+        raise Fail("Pembaruan tidak boleh dijalankan sebagai root. "
+                   "Jalankan aplikasi sebagai pengguna biasa; yang "
+                   "diganti hanya berkas AppImage milik pengguna.")
+    data = update_check_data(opener=opener)
+    if data["error"] and not data["available"]:
+        raise Fail(data["error"])
+    if not data["available"]:
+        out("Sudah versi terbaru (%s)." % VERSION)
+        return {"updated": False, "current": VERSION,
+                "latest": data["latest"]}
+    if not data["can_install"]:
+        raise Fail(data["error"] or "Pembaruan tidak dapat dipasang "
+                                    "otomatis.")
+    if confirm is not None and not confirm(data):
+        out("Pembaruan dibatalkan.")
+        return {"updated": False, "current": VERSION,
+                "latest": data["latest"]}
+    appimage = _appimage_path()
+    if appimage:
+        target = os.path.abspath(appimage)
+    else:
+        downloads = os.path.join(os.path.expanduser("~"), "Downloads")
+        folder = downloads if os.path.isdir(downloads) else os.getcwd()
+        target = os.path.join(folder, data["asset_name"])
+    target_dir = os.path.dirname(target) or "."
+    if not os.path.isdir(target_dir) or not os.access(target_dir, os.W_OK):
+        raise Fail("Folder %s tidak dapat ditulis; pembaruan dibatalkan."
+                   % target_dir)
+    out("Mengunduh %s (%.1f MB, unduhan penuh)..."
+        % (data["asset_name"], data["size"] / (1024 * 1024)))
+    tmp = _download_verified(data, target_dir, opener=opener)
+    backup = None
+    try:
+        if os.path.isfile(target):
+            backup = target + ".bak-" + VERSION
+            fd, btmp = tempfile.mkstemp(dir=target_dir,
+                                        prefix=".gti-bak-")
+            try:
+                with os.fdopen(fd, "wb") as dst, open(target, "rb") as src:
+                    shutil.copyfileobj(src, dst)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                os.chmod(btmp, 0o755)
+                os.replace(btmp, backup)
+            except BaseException:
+                try:
+                    os.remove(btmp)
+                except OSError:
+                    pass
+                raise
+        os.replace(tmp, target)
+        tmp = None
+        os.chmod(target, 0o755)
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.remove(tmp)
+    out("Pembaruan %s terpasang: %s" % (data["latest"], target))
+    if backup:
+        out("Cadangan versi lama: %s" % backup)
+    if appimage:
+        out("Mulai ulang aplikasi untuk memakai versi baru. Helper "
+            "admin root akan diperbarui pada aksi admin berikutnya "
+            "dengan autentikasi seperti biasa.")
+    else:
+        out("Aplikasi tidak berjalan sebagai AppImage, jadi berkas .py "
+            "tidak ditimpa. Jalankan AppImage baru dari path di atas.")
+    return {"updated": True, "current": VERSION,
+            "latest": data["latest"], "path": target, "backup": backup}
+
+
+def cmd_update(a):
+    if _euid() == 0:
+        raise Fail("Pembaruan tidak boleh dijalankan sebagai root. "
+                   "Jalankan sebagai pengguna biasa tanpa sudo.")
+    if a.yes:
+        confirm = None
+    elif sys.stdin.isatty():
+        def confirm(data):
+            out("Versi baru %s tersedia (%.1f MB). Versi sekarang %s."
+                % (data["latest"], data["size"] / (1024 * 1024), VERSION))
+            if data["notes"]:
+                out(data["notes"])
+            answer = input("Unduh & perbarui sekarang? [y/N] ")
+            return answer.strip().lower() in ("y", "ya", "yes")
+    else:
+        raise Fail("Pembaruan butuh konfirmasi. Jalankan di terminal, "
+                   "atau tambahkan --yes bila memang ingin memperbarui.")
+    perform_update(confirm=confirm)
+    out("SELESAI.")
+
 
 
 # ----------------------------------------------------------------- perintah
@@ -1501,6 +3014,15 @@ def cmd_restore(a):
     if meta.get("has_themes") and not has_tar:
         raise Fail("Cadangan ini seharusnya memuat folder tema, tetapi "
                    "berkasnya hilang. Tidak ada yang diubah.")
+    # 40_custom di cadangan: has_custom40 None = cadangan lama sebelum
+    # 1.1.0, keadaan 40_custom saat ini tidak disentuh (peringatan di bawah).
+    custom40_src = os.path.join(d, "40_custom")
+    restored_custom40 = None
+    if meta.get("has_custom40"):
+        if not os.path.isfile(custom40_src) or os.path.islink(custom40_src):
+            raise Fail("Cadangan ini seharusnya memuat 40_custom, tetapi "
+                       "berkasnya hilang. Tidak ada yang diubah.")
+        restored_custom40 = read_text(custom40_src)
     sp = os.path.join(d, "boot-order.json")
     restored_state = None
     if os.path.isfile(sp) and not os.path.islink(sp):
@@ -1516,6 +3038,7 @@ def cmd_restore(a):
     old_themes = None
     original_lines = read_default()
     original_state = load_state()
+    original_custom40 = _custom40_snapshot()
     changed = False
     try:
         themes_src = None
@@ -1544,6 +3067,18 @@ def cmd_restore(a):
             save_state(restored_state)
         else:
             clear_state()
+        if meta.get("has_custom40") is None:
+            out("PERINGATAN: cadangan ini dibuat sebelum versi 1.1.0 dan "
+                "tidak memuat 40_custom, jadi %s (termasuk entri "
+                "penyelamat bila ada) tidak diubah."
+                % real_path(CUSTOM_40))
+        elif meta.get("has_custom40"):
+            _write_custom40(restored_custom40,
+                            exact_mode=meta.get("custom40_mode") or 0o755)
+            out("40_custom dipulihkan dari cadangan.")
+        elif os.path.lexists(CUSTOM_40):
+            os.remove(CUSTOM_40)
+            out("40_custom dihapus (sesuai cadangan: saat itu tidak ada).")
         try:
             run_update()
         except Fail as e:
@@ -1551,7 +3086,11 @@ def cmd_restore(a):
             old_cfg = os.path.join(d, "grub.cfg")
             if not os.path.isfile(old_cfg) or os.path.islink(old_cfg):
                 raise
-            _install_cfg(read_text(old_cfg), cfg_path())
+            old_cfg_text = read_text(old_cfg)
+            keys = _rescue_block_hotkeys_strict()
+            if keys:
+                _verify_rescue_in_cfg(old_cfg_text, keys)
+            _install_cfg(old_cfg_text, cfg_path())
             out("grub.cfg dikembalikan langsung dari cadangan.")
     except BaseException:
         if changed:
@@ -1563,6 +3102,10 @@ def cmd_restore(a):
                     clear_state()
             except (OSError, Fail):
                 pass
+            try:
+                _restore_custom40_snapshot(original_custom40)
+            except (OSError, Fail):
+                pass
             _restore_old_theme(td, old_themes)
             out("Pemulihan gagal; keadaan sebelumnya dikembalikan.")
         raise
@@ -1571,7 +3114,7 @@ def cmd_restore(a):
     if old_themes:
         shutil.rmtree(old_themes, ignore_errors=True)
     try:
-        sync_hook(is_custom(load_state()))
+        sync_hook()
     except (OSError, Fail) as e:
         out("PERINGATAN: pemulihan selesai, tetapi hook apt gagal diatur: %s" % e)
     out("SELESAI. Restart komputer untuk melihat hasilnya.")
@@ -1581,6 +3124,10 @@ def cmd_reset(a):
     need_root()
     original = read_default()
     original_state = load_state()
+    original_custom40 = _custom40_snapshot()
+    # Validasi blok penyelamat dulu: blok rusak = berhenti tanpa perubahan.
+    # 40_custom skrip shell tanpa blok penyelamat tidak disentuh reset.
+    rescue_keys = _rescue_block_hotkeys_strict()
     if not update_tool():
         raise Fail("Perintah grub-mkconfig / update-grub tidak ditemukan; "
                    "tidak ada yang diubah.")
@@ -1588,20 +3135,30 @@ def cmd_reset(a):
     try:
         write_default(unset_var(read_default(), "GRUB_THEME"))
         clear_state()
+        if rescue_keys:
+            _write_custom40(_strip_rescue_block(original_custom40["text"]))
         run_update()
     except BaseException:
         try:
             write_default(original)
             if is_custom(original_state):
                 save_state(original_state)
+            _restore_custom40_snapshot(original_custom40)
         except (OSError, Fail):
             pass
         raise
     try:
-        sync_hook(False)
+        sync_hook()
     except (OSError, Fail) as e:
         out("PERINGATAN: hook apt gagal dihapus: %s" % e)
     out("Tema dinonaktifkan; pengaturan urutan/sembunyi menu dihapus.")
+    if usb_cd_ignore_enabled(original):
+        out("Catatan: abaikan mode CD driver WiFi USB tetap aktif "
+            "(itu perbaikan boot, bukan tema). Matikan dari tab "
+            "Penyelamat bila tidak diinginkan.")
+    if rescue_keys:
+        out("Entri penyelamat hotkey juga dihapus; entri custom pengguna "
+            "lain di %s tetap dipertahankan." % real_path(CUSTOM_40))
     out("SELESAI. GRUB kembali ke tampilan bawaan.")
 
 
@@ -1620,7 +3177,10 @@ def cmd_entries(a):
                 title, typ = st["titles"].get(k, k), "entry"
             else:
                 continue
-            rows.append({"key": k, "title": title, "type": typ, "hidden": k in hidden})
+            rows.append({"key": k, "title": title, "type": typ,
+                         # Penyelamat selalu tampil, tidak bisa disembunyikan.
+                         "hidden": k in hidden and k not in RESCUE_IDS,
+                         "rescue": k in RESCUE_IDS})
         print(json.dumps({"entries": rows}))
     except (OSError, Fail) as e:
         print(json.dumps({"error": str(e)}))
@@ -1642,6 +3202,11 @@ def cmd_set_order(a):
     if not _find_tool("grub-mkconfig", "grub2-mkconfig"):
         raise Fail("Perintah grub-mkconfig tidak ditemukan; tidak ada yang diubah.")
     old = load_state()
+    stripped = [k for k in hidden if k in RESCUE_IDS]
+    if stripped:
+        hidden = [k for k in hidden if k not in RESCUE_IDS]
+        out("PERINGATAN: entri penyelamat tidak boleh disembunyikan; "
+            "penyembunyiannya dibatalkan agar hotkey tetap bisa dipakai.")
     new = _clean_state(dict(old, order=order, hidden=hidden))
     default = _var_value(lines, "GRUB_DEFAULT")
     if default and default not in ("0", "saved") and not default.isdigit():
@@ -1667,7 +3232,7 @@ def cmd_set_order(a):
             pass
         raise
     try:
-        sync_hook(is_custom(load_state()))
+        sync_hook()
     except (OSError, Fail) as e:
         out("PERINGATAN: urutan menu sudah diterapkan, tetapi hook apt gagal "
             "dipasang (%s). Setelah update kernel, jalankan reapply manual." % e)
@@ -1691,33 +3256,97 @@ def cmd_reset_order(a):
             pass
         raise
     try:
-        sync_hook(False)
+        sync_hook()  # hook tetap bila entri penyelamat terpasang
     except (OSError, Fail) as e:
-        out("PERINGATAN: hook apt gagal dihapus: %s" % e)
+        out("PERINGATAN: hook apt gagal diatur: %s" % e)
     out("SELESAI. Urutan menu kembali ke bawaan.")
+    if rescue_installed():
+        out("Entri penyelamat tetap terpasang dan hook apt tetap aktif "
+            "untuk menjaganya setelah update kernel.")
 
 
 def cmd_reapply(a):
-    """Terapkan ulang pengaturan menu pada grub.cfg yang ada (hook apt)."""
+    """Terapkan ulang pengaturan menu & jaga entri penyelamat (hook apt).
+
+    Penyelamat: bila entri hilang/tersembunyi dari grub.cfg atau kernel
+    eksplisitnya basi (ada kernel lebih baru), blok diregenerasi sekali
+    dan grub.cfg dibuat ulang dengan rollback bila gagal. cfg_sha
+    mencegah kerja berulang/loop pada pemanggilan berikutnya."""
     need_root()
     try:
         st = load_state()
-        if not is_custom(st):
-            out("Tidak ada pengaturan urutan/sembunyi menu.")
+        custom = is_custom(st)
+        keys = _rescue_block_hotkeys_strict()
+        if not custom and not keys:
+            out("Tidak ada pengaturan urutan/sembunyi menu dan tidak ada "
+                "entri penyelamat.")
             return
         cfg = cfg_path()
         text = read_text(cfg)
-        if a.if_changed and st.get("cfg_sha") == sha(text):
+        hidden_cleaned = any(k in RESCUE_IDS for k in st["hidden"])
+        if hidden_cleaned:
+            st["hidden"] = [k for k in st["hidden"] if k not in RESCUE_IDS]
+        rescue_ok, stale = True, False
+        if keys:
+            try:
+                _verify_rescue_in_cfg(text, keys)
+            except Fail:
+                rescue_ok = False
+            stale = _rescue_kernel_stale(_read_optional(CUSTOM_40) or "")
+        if a.if_changed and st.get("cfg_sha") == sha(text) \
+                and rescue_ok and not stale and not hidden_cleaned:
             return
-        result = apply_state(text, st)
-        _install_cfg(result, cfg)
-        st["cfg_sha"] = sha(result)
+        if keys and (not rescue_ok or stale):
+            snapshot = _custom40_snapshot()
+            try:
+                if stale:
+                    det = _detect_rescue()
+                    base = _custom40_base(snapshot)
+                    new_text = base if base.endswith("\n\n") else \
+                        base.rstrip("\n") + "\n\n"
+                    new_text += _rescue_block(det, keys)
+                    _write_custom40(new_text, force_exec=True)
+                    _log("reapply: kernel eksplisit entri penyelamat "
+                         "basi, blok diregenerasi")
+                elif not snapshot["executable"]:
+                    _write_custom40(snapshot["text"], force_exec=True)
+                    _log("reapply: 40_custom dibuat executable agar entri "
+                         "penyelamat muncul")
+                run_update()
+            except BaseException:
+                _rollback_rescue(snapshot, text)
+                raise
+            if hidden_cleaned:
+                st2 = load_state()
+                st2["hidden"] = [k for k in st2["hidden"]
+                                 if k not in RESCUE_IDS]
+                try:
+                    save_state(st2)
+                except (OSError, Fail):
+                    pass
+            out("Entri penyelamat dipastikan ada dan tampil di grub.cfg.")
+            _log("reapply penyelamat berhasil")
+            return
+        if custom:
+            result = apply_state(text, st)
+            _install_cfg(result, cfg)
+            st["cfg_sha"] = sha(result)
+            try:
+                save_state(st)
+            except (OSError, Fail) as e:
+                out("PERINGATAN: pengaturan menu gagal disimpan: %s" % e)
+            out("Urutan & penyembunyian menu diterapkan ulang.")
+            _log("reapply berhasil")
+            return
+        # Penyelamat saja dan grub.cfg sudah benar (mis. baru dibuat ulang
+        # apt): cukup catat sha agar pemanggilan berikut tidak bekerja lagi.
+        st["cfg_sha"] = sha(text)
         try:
             save_state(st)
         except (OSError, Fail) as e:
             out("PERINGATAN: pengaturan menu gagal disimpan: %s" % e)
-        out("Urutan & penyembunyian menu diterapkan ulang.")
-        _log("reapply berhasil")
+        out("Entri penyelamat sudah ada dan tampil di grub.cfg.")
+        _log("reapply penyelamat: sudah benar")
     except BaseException as e:
         _log("reapply GAGAL: %s" % e)
         raise
@@ -2005,7 +3634,9 @@ def run_gui():
             b2.pack_start(r, False, False, 0)
 
             self.build_order_tab()
+            self.build_rescue_tab()
             self.build_backup_tab()
+            self.build_update_tab()
 
             # --- log
             self.buf = Gtk.TextBuffer()
@@ -2031,14 +3662,14 @@ def run_gui():
             self.controls.append_page(box, Gtk.Label(label="Urutan menu boot"))
             info = Gtk.Label(xalign=0, wrap=True)
             info.set_text("Centang = tampil di menu GRUB. Entri paling atas menjadi default "
-                          "boot (bila GRUB_DEFAULT=0). Cadangan dibuat otomatis sebelum "
+                          "boot (bila GRUB_DEFAULT=0). Entri penyelamat hotkey tidak bisa "
+                          "disembunyikan. Cadangan dibuat otomatis sebelum "
                           "perubahan diterapkan.")
             box.pack_start(info, False, False, 0)
             self.ostore = Gtk.ListStore(bool, str, str, str)  # tampil, nama, jenis, key
             self.otree = Gtk.TreeView(model=self.ostore)
             cell = Gtk.CellRendererToggle()
-            cell.connect("toggled", lambda c, path: self.ostore[path].__setitem__(
-                0, not self.ostore[path][0]))
+            cell.connect("toggled", self.on_toggle_entry)
             self.otree.append_column(Gtk.TreeViewColumn("Tampil", cell, active=0))
             col = Gtk.TreeViewColumn("Nama entri", Gtk.CellRendererText(), text=1)
             col.set_expand(True)
@@ -2075,7 +3706,8 @@ def run_gui():
             info = Gtk.Label(xalign=0, wrap=True)
             info.set_text("Cadangan otomatis dibuat sebelum setiap perubahan (maks. %d terbaru; "
                           "cadangan Awal & Manual tidak dihapus otomatis). Isinya: "
-                          "/etc/default/grub, grub.cfg, folder tema, dan pengaturan urutan menu. "
+                          "/etc/default/grub, grub.cfg, folder tema, pengaturan urutan menu, "
+                          "dan /etc/grub.d/40_custom (termasuk entri penyelamat). "
                           "Cadangan disimpan privat (hanya root yang bisa membaca)."
                           % MAX_AUTO_BACKUPS)
             box.pack_start(info, False, False, 0)
@@ -2107,6 +3739,296 @@ def run_gui():
             r2.pack_start(bh, False, False, 0)
             box.pack_start(r2, False, False, 0)
 
+        # -- tab penyelamat
+        def build_rescue_tab(self):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            box.set_border_width(10)
+            self.controls.append_page(box, Gtk.Label(label="Penyelamat"))
+            info = Gtk.Label(xalign=0, wrap=True)
+            info.set_text(
+                "Entri penyelamat di menu GRUB dengan tombol hotkey, "
+                "supaya tidak perlu menghafal perintah saat boot "
+                "bermasalah:\n"
+                "• G — boot normal sampai desktop, tampilan polos tanpa "
+                "tema (gfxpayload=text).\n"
+                "• T — mode teks TTY anti-blank (nomodeset + "
+                "multi-user.target), untuk diagnosis.\n"
+                "• R — muat ulang menu GRUB.\n"
+                "Tekan tombolnya saat menu/hitung mundur GRUB tampil "
+                "(termasuk menu tersembunyi yang sedang hitung mundur). "
+                "Bila sudah jatuh ke prompt grub>, hotkey tidak bekerja: "
+                "cabut perangkat USB yang mengganggu (mis. adapter WiFi "
+                "mode CD driver) atau ketik perintah configfile manual. "
+                "Cadangan dibuat otomatis sebelum perubahan, dan entri "
+                "penyelamat tidak bisa disembunyikan dari tab Urutan.")
+            box.pack_start(info, False, False, 0)
+            self.rescue_status = Gtk.Label(xalign=0, wrap=True)
+            self.rescue_status.set_text("Status: membaca…")
+            box.pack_start(self.rescue_status, False, False, 0)
+            self.rescue_usb = Gtk.Label(xalign=0, wrap=True)
+            box.pack_start(self.rescue_usb, False, False, 0)
+            r = Gtk.Box(spacing=6)
+            self.hotkey_entries = {}
+            for role, label, default in (
+                    ("g", "Hotkey G:", "g"), ("t", "Hotkey T:", "t"),
+                    ("r", "Hotkey R:", "r")):
+                r.pack_start(Gtk.Label(label=label), False, False, 0)
+                entry = Gtk.Entry(width_chars=3)
+                entry.set_max_length(1)
+                entry.set_text(default)
+                self.hotkey_entries[role] = entry
+                r.pack_start(entry, False, False, 0)
+            r.pack_start(Gtk.Label(
+                label="(satu huruf/angka, berbeda, bukan e/c)"),
+                False, False, 6)
+            box.pack_start(r, False, False, 0)
+            r = Gtk.Box(spacing=6)
+            b_install = Gtk.Button(label="Pasang / Perbarui penyelamat")
+            b_install.get_style_context().add_class("suggested-action")
+            b_install.connect("clicked", self.on_rescue_install)
+            b_remove = Gtk.Button(label="Hapus penyelamat")
+            b_remove.connect("clicked", self.on_rescue_remove)
+            b_reload = Gtk.Button(label="Muat ulang status")
+            b_reload.connect("clicked", lambda *_: self.load_rescue())
+            for b in (b_install, b_remove, b_reload):
+                r.pack_start(b, False, False, 0)
+            box.pack_start(r, False, False, 0)
+            # Abaikan mode CD driver WiFi USB Realtek.
+            self.usb_cd_enabled = False
+            usb_info = Gtk.Label(xalign=0, wrap=True)
+            usb_info.set_text(
+                "Adapter WiFi USB Realtek tertentu muncul dulu sebagai "
+                "CD berisi driver Windows, dan mode CD itu bisa membuat "
+                "boot tertahan lama/blank. Tombol di bawah membuat "
+                "Linux mengabaikan mode CD-nya saja (%s); adapter tetap "
+                "beralih ke mode WiFi dan flashdisk lain tidak "
+                "terpengaruh. Perlu restart agar terasa." % USB_CD_PARAM)
+            box.pack_start(usb_info, False, False, 0)
+            self.usb_cd_status = Gtk.Label(xalign=0, wrap=True)
+            self.usb_cd_status.set_text(
+                "Abaikan mode CD driver: membaca status…")
+            box.pack_start(self.usb_cd_status, False, False, 0)
+            r = Gtk.Box(spacing=6)
+            self.btn_usb_cd = Gtk.Button(
+                label="Abaikan mode CD driver WiFi USB")
+            self.btn_usb_cd.connect("clicked", self.on_usb_cd_toggle)
+            r.pack_start(self.btn_usb_cd, False, False, 0)
+            box.pack_start(r, False, False, 0)
+
+        def load_rescue(self):
+            def done(data):
+                if not data or "installed" not in data:
+                    self.rescue_status.set_text(
+                        "Status: belum terbaca. Klik 'Muat ulang status'.")
+                    return
+                det = data.get("detection") or {}
+                if data.get("installed"):
+                    keys = data.get("hotkeys") or {}
+                    for role in ("g", "t", "r"):
+                        if keys.get(role):
+                            self.hotkey_entries[role].set_text(keys[role])
+                    in_cfg = len(data.get("entries_in_cfg") or [])
+                    text = ("Status: TERPASANG (G=%s, T=%s, R=%s), "
+                            "%d/3 entri tampil di grub.cfg."
+                            % (keys.get("g", "?"), keys.get("t", "?"),
+                               keys.get("r", "?"), in_cfg))
+                else:
+                    text = "Status: belum terpasang."
+                if det.get("supported"):
+                    text += (" Deteksi: %s, kernel %s%s, /boot %s."
+                             % (det.get("distro", "?"),
+                                det.get("kernel", "?"),
+                                " (eksplisit, bisa basi)"
+                                if det.get("stale_risk") else "",
+                                "terpisah" if det.get("boot_separate")
+                                else "satu filesystem dengan root"))
+                elif det.get("error"):
+                    text += " Belum bisa dipasang otomatis: %s" \
+                        % det["error"]
+                self.rescue_status.set_text(text)
+                usb = [d.get("name", "") for d in data.get("usb_devices", [])
+                       if isinstance(d, dict) and d.get("driver_storage")]
+                self.rescue_usb.set_text(
+                    ("PERINGATAN USB: %s terdeteksi mode CD/driver "
+                     "storage. Perangkat seperti ini bisa membuat boot "
+                     "tertahan lama/blank; cabut sebelum boot dan colok "
+                     "lagi setelah masuk desktop, atau aktifkan abaikan "
+                     "mode CD driver di bawah." % ", ".join(usb))
+                    if usb else "")
+                usb_cd = data.get("usb_cd_ignore") or {}
+                self.usb_cd_enabled = bool(usb_cd.get("enabled"))
+                self.usb_cd_status.set_text(
+                    "Abaikan mode CD driver: %s."
+                    % ("AKTIF" if self.usb_cd_enabled else "tidak aktif"))
+                self.btn_usb_cd.set_label(
+                    "Matikan abaikan mode CD driver"
+                    if self.usb_cd_enabled
+                    else "Abaikan mode CD driver WiFi USB")
+            self.run_json(["rescue-status"], False, done)
+
+        def on_rescue_install(self, *_):
+            keys = {role: self.hotkey_entries[role].get_text().strip().lower()
+                    for role in ("g", "t", "r")}
+            try:
+                _validate_hotkeys(keys["g"], keys["t"], keys["r"])
+            except Fail as e:
+                self.log("%s\n" % e)
+                return
+            if self.confirm(
+                    "Pasang/perbarui entri penyelamat hotkey "
+                    "G=%s, T=%s, R=%s?\n\nBlok berpenanda ditulis ke "
+                    "/etc/grub.d/40_custom (entri custom lain "
+                    "dipertahankan), cadangan dibuat, lalu GRUB "
+                    "diperbarui dan hasilnya diverifikasi. Kata sandi "
+                    "admin akan diminta."
+                    % (keys["g"], keys["t"], keys["r"])):
+                self.start(["rescue-install",
+                            "--hotkey-g", keys["g"],
+                            "--hotkey-t", keys["t"],
+                            "--hotkey-r", keys["r"]])
+
+        def on_rescue_remove(self, *_):
+            if self.confirm(
+                    "Hapus entri penyelamat hotkey?\n\nHanya blok "
+                    "penyelamat di /etc/grub.d/40_custom yang dihapus; "
+                    "entri custom lain dipertahankan. Cadangan dibuat "
+                    "dulu dan GRUB diperbarui."):
+                self.start(["rescue-remove"])
+
+        def on_usb_cd_toggle(self, *_):
+            if self.usb_cd_enabled:
+                if self.confirm(
+                        "Matikan abaikan mode CD driver WiFi USB?\n\n"
+                        "Parameter %s dihapus dari konfigurasi boot "
+                        "(cadangan dibuat dulu, GRUB diperbarui). Mode "
+                        "CD adapter akan dibaca lagi saat boot, jadi "
+                        "boot bisa kembali tertahan. Perlu restart agar "
+                        "terasa." % USB_CD_PARAM):
+                    self.start(["usb-cd-ignore", "--off"])
+            else:
+                if self.confirm(
+                        "Abaikan mode CD driver WiFi USB?\n\n"
+                        "Hanya mode CD/storage adapter Realtek yang "
+                        "diabaikan (%s); adapter tetap beralih ke mode "
+                        "WiFi dan flashdisk lain tidak terpengaruh. "
+                        "Cadangan dibuat dulu, GRUB diperbarui, dan "
+                        "hasilnya diverifikasi. Kata sandi admin akan "
+                        "diminta. Perlu restart agar terasa: uji dengan "
+                        "adapter tercolok, login seharusnya tidak "
+                        "tertahan dan WiFi muncul setelah beralih mode."
+                        % USB_CD_PARAM):
+                    self.start(["usb-cd-ignore"])
+
+        # -- tab pembaruan
+        def build_update_tab(self):
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            box.set_border_width(10)
+            self.controls.append_page(box, Gtk.Label(label="Pembaruan"))
+            info = Gtk.Label(xalign=0, wrap=True)
+            info.set_text(
+                "Versi sekarang: %s\n"
+                "Pembaruan diperiksa ke GitHub Releases hanya saat "
+                "tombol di bawah ditekan (tidak ada cek otomatis saat "
+                "aplikasi dibuka, jadi hemat data). Unduhan berupa "
+                "AppImage utuh (bukan delta) dan hanya dipasang bila "
+                "SHA-256-nya cocok dengan rilis resmi. Yang diganti "
+                "hanya berkas AppImage milik Anda (cadangan versi lama "
+                "disimpan di sampingnya); helper admin root diperbarui "
+                "pada aksi admin berikutnya dengan autentikasi seperti "
+                "biasa." % VERSION)
+            box.pack_start(info, False, False, 0)
+            self.update_status = Gtk.Label(xalign=0, wrap=True)
+            self.update_status.set_text(
+                "Belum diperiksa. Tekan 'Periksa pembaruan'.")
+            box.pack_start(self.update_status, False, False, 0)
+            self.update_notes = Gtk.Label(xalign=0, wrap=True)
+            box.pack_start(self.update_notes, False, False, 0)
+            r = Gtk.Box(spacing=6)
+            b_check = Gtk.Button(label="Periksa pembaruan")
+            b_check.connect("clicked", self.on_update_check)
+            self.btn_update_download = Gtk.Button(
+                label="Unduh & perbarui")
+            self.btn_update_download.get_style_context().add_class(
+                "suggested-action")
+            self.btn_update_download.set_sensitive(False)
+            self.btn_update_download.connect(
+                "clicked", self.on_update_download)
+            self.btn_update_restart = Gtk.Button(
+                label="Mulai ulang dengan versi baru")
+            self.btn_update_restart.set_sensitive(False)
+            self.btn_update_restart.connect(
+                "clicked", self.on_update_restart)
+            for b in (b_check, self.btn_update_download,
+                      self.btn_update_restart):
+                r.pack_start(b, False, False, 0)
+            box.pack_start(r, False, False, 0)
+
+        def on_update_check(self, *_):
+            self.update_status.set_text("Memeriksa pembaruan…")
+            self.btn_update_download.set_sensitive(False)
+
+            def done(data):
+                if not data or "current" not in data:
+                    self.update_status.set_text(
+                        "Tidak dapat memeriksa pembaruan. Periksa "
+                        "koneksi internet, lalu coba lagi.")
+                    return
+                if data.get("available"):
+                    size_mb = (data.get("size") or 0) / (1024 * 1024)
+                    self.update_status.set_text(
+                        "Versi baru %s tersedia (unduhan penuh %.1f MB). "
+                        "Versi sekarang %s."
+                        % (data.get("latest"), size_mb,
+                           data.get("current")))
+                    self.btn_update_download.set_sensitive(
+                        bool(data.get("can_install")))
+                    if not data.get("can_install") and data.get("error"):
+                        self.update_status.set_text(
+                            self.update_status.get_text() + " "
+                            + str(data["error"]))
+                elif data.get("error"):
+                    self.update_status.set_text(str(data["error"]))
+                else:
+                    self.update_status.set_text(
+                        "Sudah versi terbaru (%s)." % data.get("current"))
+                self.update_notes.set_text(
+                    ("Catatan rilis:\n" + str(data["notes"]))
+                    if data.get("notes") else "")
+            self.run_json(["update-check"], False, done, timeout=90)
+
+        def on_update_download(self, *_):
+            if not self.confirm(
+                    "Unduh & pasang pembaruan sekarang?\n\nAppImage "
+                    "baru diunduh utuh, SHA-256 diverifikasi, lalu "
+                    "berkas AppImage Anda diganti (cadangan versi lama "
+                    "disimpan di sampingnya). Tanpa kata sandi admin."):
+                return
+            self.btn_update_download.set_sensitive(False)
+
+            def done(rc):
+                if rc == 0:
+                    self.update_status.set_text(
+                        "Pembaruan terpasang. Mulai ulang aplikasi "
+                        "untuk memakai versi baru.")
+                    self.btn_update_restart.set_sensitive(True)
+                else:
+                    self.update_status.set_text(
+                        "Pembaruan gagal; versi lama tetap utuh. "
+                        "Lihat catatan di bawah.")
+            self.start_user(["update", "--yes"], done)
+
+        def on_update_restart(self, *_):
+            appimage = _appimage_path()
+            if appimage:
+                try:
+                    os.execv(appimage, [appimage])
+                except OSError as e:
+                    self.log("Tidak dapat memulai ulang: %s\n" % e)
+            else:
+                self.log("AppImage baru ada di folder Downloads; "
+                         "jalankan berkas itu untuk versi baru.\n")
+
+
         # -- helpers
         def on_delete_event(self, *_):
             if self.busy:
@@ -2115,7 +4037,17 @@ def run_gui():
                 return True  # jangan tutup di tengah operasi root
             return False
 
-        def run_json(self, argv, root, cb):
+        def on_toggle_entry(self, _cell, path):
+            row = self.ostore[path]
+            if row[3] in RESCUE_IDS:
+                row[0] = True
+                self.ostatus.set_text(
+                    "Entri penyelamat tidak bisa disembunyikan agar "
+                    "hotkey tetap bisa dipakai.")
+                return
+            row[0] = not row[0]
+
+        def run_json(self, argv, root, cb, timeout=30):
             def work():
                 try:
                     if root:
@@ -2136,7 +4068,6 @@ def run_gui():
                         timeout = 300  # beri waktu mengetik kata sandi
                     else:
                         cmd = [sys.executable, script] + argv
-                        timeout = 30
                     r = subprocess.run(cmd, capture_output=True, text=True,
                                        errors="replace", timeout=timeout)
                     data = _parse_json_output(r.stdout)
@@ -2301,6 +4232,9 @@ def run_gui():
             # prompt hanya bila pengguna mengklik Muat ulang.
             self.load_entries(False)
             self.load_backups()
+            self.load_rescue()
+            # Pembaruan TIDAK diperiksa otomatis di sini (hemat data);
+            # hanya tombol di tab Pembaruan yang memeriksanya.
 
             def done(info):
                 self.combo.remove_all()
@@ -2354,6 +4288,48 @@ def run_gui():
                 GLib.idle_add(self.finish, rc)
 
             threading.Thread(target=work, daemon=True).start()
+
+        def start_user(self, argv, on_done=None):
+            """Jalankan perintah sebagai pengguna biasa (pembaruan
+            aplikasi; TIDAK pernah lewat pkexec/helper)."""
+            if self.busy:
+                return
+            self.busy = True
+            self.controls.set_sensitive(False)
+            self.log("\n" + "=" * 50 + "\n")
+            cmd = [sys.executable, script] + list(argv)
+
+            def work():
+                try:
+                    p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, text=True,
+                                         errors="replace", bufsize=1)
+                    timer = threading.Timer(600, p.kill)
+                    timer.daemon = True
+                    timer.start()
+                    try:
+                        for line in p.stdout:
+                            GLib.idle_add(self.log, line[:4000])
+                        rc = p.wait()
+                    finally:
+                        timer.cancel()
+                        if p.stdout:
+                            p.stdout.close()
+                except Exception as e:
+                    GLib.idle_add(self.log, "%s\n" % e)
+                    rc = 1
+                GLib.idle_add(self.finish_user, rc, on_done)
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def finish_user(self, rc, on_done):
+            self.busy = False
+            self.controls.set_sensitive(True)
+            if rc != 0:
+                self.log("\nGAGAL (kode %d).\n" % rc)
+            if on_done:
+                on_done(rc)
+            self.refresh()
 
         def _extract_failed(self, msg):
             self.busy = False
@@ -2465,8 +4441,9 @@ def run_gui():
         def on_restore(self, *_):
             bid = self.selected_backup()
             if bid and self.confirm(
-                    "Pulihkan cadangan %s?\n\n/etc/default/grub, folder tema, dan "
-                    "pengaturan menu dikembalikan lalu GRUB diperbarui. Kondisi saat ini "
+                    "Pulihkan cadangan %s?\n\n/etc/default/grub, folder tema, "
+                    "pengaturan menu, dan 40_custom (termasuk entri penyelamat) "
+                    "dikembalikan lalu GRUB diperbarui. Kondisi saat ini "
                     "dicadangkan dulu." % bid):
                 self.start(["restore", bid])
 
@@ -2476,18 +4453,21 @@ def run_gui():
                 self.start(["delete-backup", bid])
 
         def on_reset(self, *_):
-            if self.confirm("Kembalikan GRUB ke tampilan bawaan?\n\nTema dinonaktifkan dan "
-                            "pengaturan urutan/sembunyi menu dihapus (file tema tidak "
-                            "dihapus). Kondisi saat ini dicadangkan dulu."):
+            if self.confirm("Kembalikan GRUB ke tampilan bawaan?\n\nTema dinonaktifkan, "
+                            "pengaturan urutan/sembunyi menu dihapus, dan entri "
+                            "penyelamat hotkey juga dihapus (file tema dan entri "
+                            "custom lain tidak dihapus). Abaikan mode CD "
+                            "driver WiFi USB tidak ikut dimatikan. Kondisi "
+                            "saat ini dicadangkan dulu."):
                 self.start(["reset"])
 
         def on_uninstall_helper(self, *_):
             if self.confirm(
                     "Hapus helper admin, kebijakan polkit, dan hook apt?\n\n"
-                    "Tema, cadangan, dan pengaturan urutan menu tidak dihapus, "
-                    "tetapi urutan menu tidak lagi diterapkan ulang otomatis "
-                    "setelah update kernel. Aksi admin berikutnya akan "
-                    "memasang helper lagi."):
+                    "Tema, cadangan, pengaturan urutan menu, dan entri "
+                    "penyelamat tidak dihapus, tetapi urutan menu dan "
+                    "penyelamat tidak lagi dijaga otomatis setelah update "
+                    "kernel. Aksi admin berikutnya akan memasang helper lagi."):
                 self.start(["uninstall-helper"])
 
     Win().show_all()
@@ -2496,19 +4476,24 @@ def run_gui():
 
 
 # ----------------------------------------------------------------------- main
+# Perintah yang butuh root (whitelist __helper-run otomatis dari sini).
+# rescue-status/update-check/update TIDAK di sini: update justru menolak
+# root dan tidak pernah dijalankan lewat pkexec/helper.
 ROOT_CMDS = ("install", "remove", "disable", "backup", "restore",
              "delete-backup", "reset", "set-order", "reset-order", "reapply",
-             "install-helper", "uninstall-helper")
+             "install-helper", "uninstall-helper",
+             "rescue-install", "rescue-remove", "usb-cd-ignore")
 
 
 def _build_parser():
     ap = argparse.ArgumentParser(
         description="%s %s — pasang tema GRUB, atur urutan menu boot, "
-                    "dengan cadangan otomatis." % (APP, VERSION),
+                    "entri penyelamat hotkey, dengan cadangan otomatis."
+                    % (APP, VERSION),
         allow_abbrev=False)
     ap.add_argument("--version", action="version",
                     version="%s %s" % (APP, VERSION))
-    sub = ap.add_subparsers(dest="cmd", metavar="{install,list,remove,disable,backup,backups,restore,delete-backup,reset,entries,set-order,reset-order,reapply,install-helper,uninstall-helper,gui}")
+    sub = ap.add_subparsers(dest="cmd", metavar="{install,list,remove,disable,backup,backups,restore,delete-backup,reset,entries,set-order,reset-order,reapply,rescue-status,rescue-install,rescue-remove,usb-cd-ignore,update-check,update,install-helper,uninstall-helper,gui}")
     i = sub.add_parser("install", help="pasang tema dari arsip/folder")
     i.add_argument("source")
     i.add_argument("--name", help="nama folder tema (default: nama arsip)")
@@ -2535,6 +4520,28 @@ def _build_parser():
     sub.add_parser("reset-order", help="hapus pengaturan urutan/sembunyi menu")
     ra = sub.add_parser("reapply", help="terapkan ulang pengaturan menu ke grub.cfg")
     ra.add_argument("--if-changed", action="store_true")
+    sub.add_parser("rescue-status",
+                   help="status entri penyelamat hotkey (JSON, tanpa root)")
+    ri = sub.add_parser("rescue-install",
+                        help="pasang/perbarui entri penyelamat hotkey G/T/R")
+    ri.add_argument("--hotkey-g", default="g",
+                    help="hotkey boot normal polos (default g)")
+    ri.add_argument("--hotkey-t", default="t",
+                    help="hotkey mode teks anti-blank (default t)")
+    ri.add_argument("--hotkey-r", default="r",
+                    help="hotkey muat ulang menu GRUB (default r)")
+    sub.add_parser("rescue-remove", help="hapus entri penyelamat hotkey")
+    uc = sub.add_parser(
+        "usb-cd-ignore",
+        help="abaikan mode CD driver WiFi USB Realtek saat boot")
+    uc.add_argument("--off", action="store_true",
+                    help="matikan abaikan mode CD driver")
+    sub.add_parser("update-check",
+                   help="periksa pembaruan aplikasi di GitHub Releases (JSON)")
+    up = sub.add_parser("update",
+                        help="unduh & pasang pembaruan aplikasi (pengguna biasa)")
+    up.add_argument("--yes", action="store_true",
+                    help="tanpa konfirmasi terminal")
     sub.add_parser("install-helper",
                    help="pasang helper admin milik root + kebijakan polkit")
     sub.add_parser("uninstall-helper",
@@ -2567,6 +4574,11 @@ def _dispatch(a):
      "restore": cmd_restore, "delete-backup": cmd_delete_backup,
      "reset": cmd_reset, "entries": cmd_entries, "set-order": cmd_set_order,
      "reset-order": cmd_reset_order, "reapply": cmd_reapply,
+     "rescue-status": cmd_rescue_status,
+     "rescue-install": cmd_rescue_install,
+     "rescue-remove": cmd_rescue_remove,
+     "usb-cd-ignore": cmd_usb_cd_ignore,
+     "update-check": cmd_update_check, "update": cmd_update,
      "install-helper": cmd_install_helper,
      "uninstall-helper": cmd_uninstall_helper}[a.cmd](a)
     return 0

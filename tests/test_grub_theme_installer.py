@@ -8,6 +8,8 @@ konstanta modul), grub-mkconfig diganti skrip palsu. Tidak menyentuh
 /boot, /etc, atau GRUB sungguhan.
 """
 import argparse
+import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -33,8 +35,13 @@ spec = importlib.util.spec_from_file_location("gti", SCRIPT)
 gti = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gti)
 
+ROOT_UUID = "11111111-2222-3333-4444-555555555555"
+BOOT_UUID = "66666666-7777-8888-9999-aaaaaaaaaaaa"
+
 CFG = """set default=0
 menuentry 'Linux Mint' --class linux --id mint {
+    insmod part_gpt
+    insmod ext2
     linux /vmlinuz root=/dev/sda1
 }
 submenu 'Pilihan lanjutan' --id advanced {
@@ -62,7 +69,8 @@ class Sandbox(unittest.TestCase):
         for d in ("etc/default", "boot/grub/themes", "var/backups",
                   "etc/grub-theme-installer", "usr/local/lib",
                   "usr/share/polkit-1/actions", "var/log",
-                  "etc/apt/apt.conf.d", "bin"):
+                  "etc/apt/apt.conf.d", "bin", "etc/grub.d", "proc",
+                  "sys/bus/usb/devices"):
             os.makedirs(os.path.join(self.root, d), exist_ok=True)
         self.saved = {}
         values = {
@@ -76,12 +84,34 @@ class Sandbox(unittest.TestCase):
                            "com.github.dumyryzen203.grub-theme-installer.policy",
             "LOG_FILE": self.root + "/var/log/grub-theme-installer.log",
             "APT_HOOK": self.root + "/etc/apt/apt.conf.d/99-grub-theme-installer",
+            "CUSTOM_40": self.root + "/etc/grub.d/40_custom",
         }
         for k, v in values.items():
             self.saved[k] = getattr(gti, k)
             setattr(gti, k, v)
         with open(gti.DEFAULT_GRUB, "w") as f:
-            f.write('GRUB_DEFAULT=0\nGRUB_TIMEOUT=5\nGRUB_TERMINAL=console\n')
+            f.write('GRUB_DEFAULT=0\nGRUB_TIMEOUT=5\nGRUB_TERMINAL=console\n'
+                    'GRUB_CMDLINE_LINUX=""\n'
+                    'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"\n')
+        # Sistem generik untuk deteksi penyelamat (bukan data mesin nyata).
+        with open(os.path.join(self.root, "etc/os-release"), "w") as f:
+            f.write('NAME="Distro Uji"\nID=distrouji\n'
+                    'PRETTY_NAME="Distro Uji 1.0"\n')
+        with open(os.path.join(self.root, "etc/fstab"), "w") as f:
+            f.write("UUID=%s / ext4 errors=remount-ro 0 1\n"
+                    "UUID=1234-ABCD /boot/efi vfat umask=0077 0 1\n"
+                    % ROOT_UUID)
+        with open(os.path.join(self.root, "proc/mounts"), "w") as f:
+            f.write("/dev/sda2 / ext4 rw,relatime 0 0\n"
+                    "proc /proc proc rw,nosuid,nodev,noexec 0 0\n")
+        for name in ("vmlinuz-6.8.0-1-generic",
+                     "initrd.img-6.8.0-1-generic"):
+            with open(os.path.join(self.root, "boot", name), "w") as f:
+                f.write("kernel-uji")
+        os.symlink("boot/vmlinuz-6.8.0-1-generic",
+                   os.path.join(self.root, "vmlinuz"))
+        os.symlink("boot/initrd.img-6.8.0-1-generic",
+                   os.path.join(self.root, "initrd.img"))
         with open(gti.cfg_path(), "w") as f:
             f.write(CFG)
         # grub-mkconfig palsu: menulis CFG ke berkas -o
@@ -97,10 +127,53 @@ class Sandbox(unittest.TestCase):
     def write_mkconfig(self, ok=True):
         with open(self.mkconfig, "w") as f:
             if ok:
-                f.write('#!/bin/sh\ncp "%s" "$2"\n' % self.cfg_src)
+                # Seperti grub-mkconfig sungguhan: entri dasar memuat
+                # GRUB_CMDLINE_LINUX + GRUB_CMDLINE_LINUX_DEFAULT, lalu
+                # 40_custom pola tail dijalankan bila executable,
+                # sehingga entri custom/penyelamat benar-benar muncul
+                # di cfg hasil.
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import os, re, subprocess, sys\n"
+                    "cfg = open(%r).read()\n"
+                    "default = open(%r).read()\n"
+                    "tokens = []\n"
+                    "for key in ('GRUB_CMDLINE_LINUX',\n"
+                    "            'GRUB_CMDLINE_LINUX_DEFAULT'):\n"
+                    "    vals = re.findall(r'^' + key + r'=\"([^\"]*)\"',\n"
+                    "                      default, re.M)\n"
+                    "    if vals:\n"
+                    "        tokens += vals[-1].split()\n"
+                    "if tokens:\n"
+                    "    cfg = cfg.replace(\n"
+                    "        'linux /vmlinuz root=/dev/sda1\\n',\n"
+                    "        'linux /vmlinuz root=/dev/sda1 '\n"
+                    "        + ' '.join(tokens) + '\\n', 1)\n"
+                    "custom = %r\n"
+                    "if os.access(custom, os.X_OK):\n"
+                    "    cfg += subprocess.run([custom],\n"
+                    "                          capture_output=True,\n"
+                    "                          text=True).stdout\n"
+                    "open(sys.argv[2], 'w').write(cfg)\n"
+                    % (self.cfg_src, gti.DEFAULT_GRUB, gti.CUSTOM_40))
             else:
                 f.write('#!/bin/sh\necho "mkconfig gagal" >&2\nexit 1\n')
         os.chmod(self.mkconfig, 0o755)
+
+    def rescue_args(self, g="g", t="t", r="r"):
+        return argparse.Namespace(hotkey_g=g, hotkey_t=t, hotkey_r=r)
+
+    def write_custom40(self, text, mode=0o755):
+        with open(gti.CUSTOM_40, "w") as f:
+            f.write(text)
+        os.chmod(gti.CUSTOM_40, mode)
+
+    def read_custom40(self):
+        with open(gti.CUSTOM_40) as f:
+            return f.read()
+
+    def read_cfg(self):
+        return gti.read_text(gti.cfg_path())
 
     def tearDown(self):
         gti._find_tool = self.saved_find_tool
@@ -601,12 +674,798 @@ class TestPrepareInstall(Sandbox):
                          "/boot/grub/themes/tema-keren/theme.txt")
 
 
+USER_CUSTOM = """#!/bin/sh
+exec tail -n +3 $0
+# entri buatan pengguna, jangan dihapus
+menuentry 'Entri Saya' --id entri-saya {
+    linux /vmlinuz root=/dev/sda2
+}
+"""
+
+
+class TestRescue(Sandbox):
+    def test_install_success_gtr(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_rescue_install(self.rescue_args())
+        text = self.read_custom40()
+        self.assertTrue(text.startswith("#!/bin/sh\nexec tail -n +3 $0\n"))
+        self.assertTrue(os.access(gti.CUSTOM_40, os.X_OK))
+        self.assertEqual(text.count(gti.RESCUE_BEGIN), 1)
+        for rid, hk, tag in zip(gti.RESCUE_IDS, "gtr", "GTR"):
+            self.assertIn("--hotkey=%s" % hk, text)
+            self.assertIn("--id %s" % rid, text)
+            self.assertIn("[%s]" % tag, text)
+        self.assertIn("Distro Uji", text)
+        self.assertIn("--class distrouji --class gnu-linux --class gnu "
+                      "--class os", text)
+        # UUID dari fstab sandbox, bukan hardcode.
+        self.assertIn("search --no-floppy --fs-uuid --set=root %s"
+                      % ROOT_UUID, text)
+        self.assertIn("linux /vmlinuz root=UUID=%s ro quiet splash"
+                      % ROOT_UUID, text)
+        self.assertIn("set gfxpayload=text", text)
+        self.assertIn("nomodeset systemd.unit=multi-user.target", text)
+        t_line = [l for l in text.splitlines()
+                  if "nomodeset" in l][0]
+        self.assertNotIn("quiet", t_line)
+        self.assertNotIn("splash", t_line)
+        self.assertIn("configfile /boot/grub/grub.cfg", text)
+        self.assertIn("insmod part_gpt", text)  # disalin dari grub.cfg
+        cfg = self.read_cfg()
+        for rid in gti.RESCUE_IDS:
+            self.assertIn(rid, cfg)
+        self.assertTrue(os.path.isfile(gti.APT_HOOK))  # hook rescue saja
+        backups = gti.list_backups()
+        self.assertTrue(backups)
+        d = os.path.join(gti.BACKUP_DIR, backups[0]["id"])
+        with open(os.path.join(d, "manifest.json")) as f:
+            self.assertFalse(json.load(f)["has_custom40"])
+        status = gti.rescue_status_data()
+        self.assertTrue(status["installed"])
+        self.assertEqual(status["hotkeys"], {"g": "g", "t": "t", "r": "r"})
+        self.assertEqual(len(status["entries_in_cfg"]), 3)
+        self.assertTrue(status["detection"]["supported"])
+        self.assertNotIn(ROOT_UUID, json.dumps(status))
+
+    def test_idempotent_and_update_hotkeys(self):
+        gti.cmd_rescue_install(self.rescue_args())
+        first = self.read_custom40()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_rescue_install(self.rescue_args())
+        self.assertIn("sudah terpasang", buf.getvalue())
+        self.assertEqual(self.read_custom40(), first)
+        gti.cmd_rescue_install(self.rescue_args("x", "y", "z"))
+        text = self.read_custom40()
+        self.assertEqual(text.count(gti.RESCUE_BEGIN), 1)
+        self.assertIn("--hotkey=x", text)
+        self.assertIn("[X]", text)
+        self.assertNotIn("--hotkey=g", text)
+        cfg = self.read_cfg()
+        self.assertIn("--hotkey=z", cfg)
+        self.assertNotIn("--hotkey=r", cfg)
+
+    def test_user_custom_preserved_and_nonexec_warning(self):
+        self.write_custom40(USER_CUSTOM, mode=0o644)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_rescue_install(self.rescue_args())
+        self.assertIn("ikut aktif", buf.getvalue())
+        text = self.read_custom40()
+        self.assertIn("Entri Saya", text)
+        self.assertIn("# entri buatan pengguna, jangan dihapus", text)
+        self.assertTrue(os.access(gti.CUSTOM_40, os.X_OK))
+        self.assertIn("entri-saya", self.read_cfg())
+
+    def test_non_tail_and_broken_markers_rejected_unchanged(self):
+        script = "#!/bin/sh\necho halo\nmenuentry 'X' { true; }\n"
+        self.write_custom40(script)
+        before_cfg = self.read_cfg()
+        with self.assertRaises(gti.Fail):
+            gti.cmd_rescue_install(self.rescue_args())
+        self.assertEqual(self.read_custom40(), script)
+        self.assertEqual(self.read_cfg(), before_cfg)
+        broken = USER_CUSTOM + gti.RESCUE_BEGIN + "\nmenuentry 'Y' { true; }\n"
+        self.write_custom40(broken)
+        with self.assertRaises(gti.Fail):
+            gti.cmd_rescue_install(self.rescue_args())
+        self.assertEqual(self.read_custom40(), broken)
+        dup = (USER_CUSTOM + gti.RESCUE_BEGIN + "\n" + gti.RESCUE_END
+               + "\n" + gti.RESCUE_BEGIN + "\n" + gti.RESCUE_END + "\n")
+        self.write_custom40(dup)
+        with self.assertRaises(gti.Fail):
+            gti.cmd_rescue_remove(argparse.Namespace())
+        self.assertEqual(self.read_custom40(), dup)
+
+    def test_hotkey_validation_and_conflicts(self):
+        for args in (self.rescue_args("gg", "t", "r"),
+                     self.rescue_args("g", "g", "r"),
+                     self.rescue_args("e", "t", "r"),
+                     self.rescue_args("g", "c", "r"),
+                     self.rescue_args("!", "t", "r")):
+            with self.assertRaises(gti.Fail):
+                gti.cmd_rescue_install(args)
+            self.assertFalse(os.path.exists(gti.CUSTOM_40))
+        # Bentrok dengan entri custom pengguna.
+        conflict = USER_CUSTOM.replace(
+            "menuentry 'Entri Saya' --id entri-saya",
+            "menuentry 'Entri Saya' --hotkey=g --id entri-saya")
+        self.write_custom40(conflict)
+        with self.assertRaises(gti.Fail):
+            gti.cmd_rescue_install(self.rescue_args())
+        self.assertEqual(self.read_custom40(), conflict)
+        # Bentrok dengan entri non-penyelamat di grub.cfg.
+        self.write_custom40(USER_CUSTOM)
+        with open(self.cfg_src, "w") as f:
+            f.write(CFG.replace("menuentry 'Windows' --id windows",
+                                "menuentry 'Windows' --hotkey=t --id windows"))
+        with open(gti.cfg_path(), "w") as f:
+            f.write(gti.read_text(self.cfg_src))
+        with self.assertRaises(gti.Fail):
+            gti.cmd_rescue_install(self.rescue_args())
+        self.assertEqual(self.read_custom40(), USER_CUSTOM)
+
+    def test_remove_clean_preserves_user(self):
+        self.write_custom40(USER_CUSTOM)
+        gti.cmd_rescue_install(self.rescue_args())
+        gti.cmd_rescue_remove(argparse.Namespace())
+        text = self.read_custom40()
+        self.assertIn("Entri Saya", text)
+        self.assertNotIn(gti.RESCUE_BEGIN, text)
+        cfg = self.read_cfg()
+        self.assertNotIn("gti-penyelamat", cfg)
+        self.assertIn("entri-saya", cfg)
+        self.assertFalse(os.path.exists(gti.APT_HOOK))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_rescue_remove(argparse.Namespace())
+        self.assertIn("tidak terpasang", buf.getvalue())
+
+    def test_rollback_on_mkconfig_failure(self):
+        self.write_custom40(USER_CUSTOM, mode=0o644)
+        before_cfg = self.read_cfg()
+        self.write_mkconfig(ok=False)
+        with self.assertRaises(gti.Fail):
+            gti.cmd_rescue_install(self.rescue_args())
+        self.assertEqual(self.read_custom40(), USER_CUSTOM)
+        self.assertEqual(stat.S_IMODE(os.stat(gti.CUSTOM_40).st_mode),
+                         0o644)
+        self.assertEqual(self.read_cfg(), before_cfg)
+        # Rollback remove juga.
+        self.write_mkconfig(ok=True)
+        gti.cmd_rescue_install(self.rescue_args())
+        installed = self.read_custom40()
+        before_cfg = self.read_cfg()
+        self.write_mkconfig(ok=False)
+        with self.assertRaises(gti.Fail):
+            gti.cmd_rescue_remove(argparse.Namespace())
+        self.assertEqual(self.read_custom40(), installed)
+        self.assertEqual(self.read_cfg(), before_cfg)
+
+    def test_run_update_fails_if_rescue_missing_in_result(self):
+        gti.cmd_rescue_install(self.rescue_args())
+        before_cfg = self.read_cfg()
+        os.chmod(gti.CUSTOM_40, 0o644)  # mkconfig tidak menjalankannya
+        with self.assertRaises(gti.Fail):
+            gti.run_update()
+        self.assertEqual(self.read_cfg(), before_cfg)
+
+    def test_backup_restore_custom40(self):
+        gti.cmd_rescue_install(self.rescue_args())
+        bid = gti.make_backup("dengan penyelamat", kind="manual")
+        d = os.path.join(gti.BACKUP_DIR, bid)
+        self.assertEqual(stat.S_IMODE(
+            os.stat(os.path.join(d, "40_custom")).st_mode), 0o600)
+        gti.cmd_rescue_remove(argparse.Namespace())
+        self.assertNotIn(gti.RESCUE_BEGIN, self.read_custom40())
+        gti.cmd_restore(argparse.Namespace(id=bid))
+        self.assertIn(gti.RESCUE_BEGIN, self.read_custom40())
+        self.assertIn("gti-penyelamat-g", self.read_cfg())
+        self.assertTrue(os.path.isfile(gti.APT_HOOK))
+        # Cadangan sebelum penyelamat (40_custom tidak ada) menghapusnya.
+        os.remove(gti.CUSTOM_40)
+        bid2 = gti.make_backup("tanpa 40_custom", kind="manual")
+        gti.cmd_rescue_install(self.rescue_args())
+        gti.cmd_restore(argparse.Namespace(id=bid2))
+        self.assertFalse(os.path.exists(gti.CUSTOM_40))
+        self.assertNotIn("gti-penyelamat", self.read_cfg())
+        self.assertFalse(os.path.exists(gti.APT_HOOK))
+
+    def test_restore_old_backup_without_custom40_marker(self):
+        gti.cmd_rescue_install(self.rescue_args())
+        bid = gti.make_backup("cadangan lama", kind="manual")
+        d = os.path.join(gti.BACKUP_DIR, bid)
+        with open(os.path.join(d, "manifest.json")) as f:
+            meta = json.load(f)
+        del meta["has_custom40"]
+        del meta["custom40_mode"]
+        with open(os.path.join(d, "manifest.json"), "w") as f:
+            json.dump(meta, f)
+        os.remove(os.path.join(d, "40_custom"))
+        before = self.read_custom40()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_restore(argparse.Namespace(id=bid))
+        self.assertIn("tidak memuat 40_custom", buf.getvalue())
+        self.assertEqual(self.read_custom40(), before)
+
+    def test_reset_removes_block_preserves_user_and_rollback(self):
+        self.write_custom40(USER_CUSTOM)
+        gti.cmd_rescue_install(self.rescue_args())
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_reset(argparse.Namespace())
+        self.assertIn("Entri penyelamat hotkey juga dihapus",
+                      buf.getvalue())
+        text = self.read_custom40()
+        self.assertIn("Entri Saya", text)
+        self.assertNotIn(gti.RESCUE_BEGIN, text)
+        self.assertNotIn("gti-penyelamat", self.read_cfg())
+        self.assertIn("entri-saya", self.read_cfg())
+        self.assertFalse(os.path.exists(gti.APT_HOOK))
+        # Rollback reset saat mkconfig gagal.
+        gti.cmd_rescue_install(self.rescue_args())
+        installed = self.read_custom40()
+        self.write_mkconfig(ok=False)
+        with self.assertRaises(gti.Fail):
+            gti.cmd_reset(argparse.Namespace())
+        self.assertEqual(self.read_custom40(), installed)
+
+    def test_never_hidden_apply_and_set_order(self):
+        gti.cmd_rescue_install(self.rescue_args())
+        cfg = self.read_cfg()
+        st = {"order": [], "hidden": list(gti.RESCUE_IDS) + ["windows"],
+              "titles": {}, "cfg_sha": ""}
+        new = gti.apply_state(cfg, st)
+        for rid in gti.RESCUE_IDS:
+            self.assertIn(rid, new)
+        self.assertNotIn("--id windows", new)
+        data = json.dumps({"order": [], "hidden": [gti.RESCUE_IDS[0]]})
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_set_order(argparse.Namespace(data=data))
+        self.assertIn("tidak boleh disembunyikan", buf.getvalue())
+        self.assertEqual(gti.load_state()["hidden"], [])
+        self.assertIn("gti-penyelamat-g", self.read_cfg())
+        # entries JSON menandai rescue dan tidak hidden.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_entries(argparse.Namespace())
+        rows = {r["key"]: r for r in json.loads(buf.getvalue())["entries"]}
+        self.assertTrue(rows[gti.RESCUE_IDS[0]]["rescue"])
+        self.assertFalse(rows[gti.RESCUE_IDS[0]]["hidden"])
+
+    def test_hook_rescue_only_and_reapply_restores_missing(self):
+        gti.cmd_rescue_install(self.rescue_args())
+        self.assertFalse(gti.is_custom(gti.load_state()))
+        self.assertTrue(os.path.isfile(gti.APT_HOOK))
+        # apt membuat ulang grub.cfg tanpa penyelamat (simulasi).
+        with open(gti.cfg_path(), "w") as f:
+            f.write(CFG)
+        gti.cmd_reapply(argparse.Namespace(if_changed=True))
+        self.assertIn("gti-penyelamat-g", self.read_cfg())
+        # Sudah benar + sha sama: tidak bekerja lagi.
+        before = self.read_cfg()
+        gti.cmd_reapply(argparse.Namespace(if_changed=True))
+        self.assertEqual(self.read_cfg(), before)
+        # Reset urutan tidak menghapus hook selama penyelamat terpasang.
+        gti.cmd_reset_order(argparse.Namespace())
+        self.assertTrue(os.path.isfile(gti.APT_HOOK))
+        self.assertIn("gti-penyelamat-g", self.read_cfg())
+
+    def test_separate_boot_paths(self):
+        with open(os.path.join(self.root, "etc/fstab"), "a") as f:
+            f.write("UUID=%s /boot ext4 defaults 0 2\n" % BOOT_UUID)
+        with open(os.path.join(self.root, "proc/mounts"), "a") as f:
+            f.write("/dev/sda3 /boot ext4 rw,relatime 0 0\n")
+        os.symlink("vmlinuz-6.8.0-1-generic",
+                   os.path.join(self.root, "boot/vmlinuz"))
+        os.symlink("initrd.img-6.8.0-1-generic",
+                   os.path.join(self.root, "boot/initrd.img"))
+        gti.cmd_rescue_install(self.rescue_args())
+        text = self.read_custom40()
+        self.assertIn("search --no-floppy --fs-uuid --set=root %s"
+                      % BOOT_UUID, text)
+        self.assertIn("linux /vmlinuz root=UUID=%s" % ROOT_UUID, text)
+        self.assertNotIn("linux /boot/vmlinuz", text)
+        self.assertIn("configfile /grub/grub.cfg", text)
+        self.assertTrue(gti.rescue_status_data()["detection"]
+                        ["boot_separate"])
+
+    def test_explicit_kernel_warning_and_reapply_stale(self):
+        os.remove(os.path.join(self.root, "vmlinuz"))
+        os.remove(os.path.join(self.root, "initrd.img"))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_rescue_install(self.rescue_args())
+        self.assertIn("kernel eksplisit", buf.getvalue())
+        text = self.read_custom40()
+        self.assertIn("linux /boot/vmlinuz-6.8.0-1-generic", text)
+        self.assertTrue(gti.rescue_status_data()["detection"]
+                        ["stale_risk"])
+        # Kernel lebih baru muncul; reapply meregenerasi blok.
+        for name in ("vmlinuz-6.9.0-2-generic",
+                     "initrd.img-6.9.0-2-generic"):
+            with open(os.path.join(self.root, "boot", name), "w") as f:
+                f.write("baru")
+        gti.cmd_reapply(argparse.Namespace(if_changed=True))
+        text = self.read_custom40()
+        self.assertIn("linux /boot/vmlinuz-6.9.0-2-generic", text)
+        self.assertIn("vmlinuz-6.9.0-2-generic", self.read_cfg())
+
+    def test_btrfs_subvol_prefix_and_rootflags(self):
+        with open(os.path.join(self.root, "etc/fstab"), "w") as f:
+            f.write("UUID=%s / btrfs subvol=@ 0 0\n" % ROOT_UUID)
+        with open(os.path.join(self.root, "proc/mounts"), "w") as f:
+            f.write("/dev/sda2 / btrfs rw,subvol=/@,subvolid=256 0 0\n")
+        gti.cmd_rescue_install(self.rescue_args())
+        text = self.read_custom40()
+        self.assertIn("linux /@/vmlinuz root=UUID=%s ro "
+                      "rootflags=subvol=@ quiet splash" % ROOT_UUID, text)
+        self.assertIn("initrd /@/initrd.img", text)
+        self.assertIn("configfile /@/boot/grub/grub.cfg", text)
+
+    def test_unsupported_configs_rejected(self):
+        # UUID root tidak ketemu.
+        with open(os.path.join(self.root, "etc/fstab"), "w") as f:
+            f.write("/dev/sda2 / ext4 defaults 0 1\n")
+        with self.assertRaises(gti.Fail):
+            gti.cmd_rescue_install(self.rescue_args())
+        self.assertFalse(os.path.exists(gti.CUSTOM_40))
+        # Root LUKS tanpa /boot terpisah.
+        with open(os.path.join(self.root, "etc/fstab"), "w") as f:
+            f.write("UUID=%s / ext4 defaults 0 1\n" % ROOT_UUID)
+        with open(os.path.join(self.root, "proc/mounts"), "w") as f:
+            f.write("/dev/mapper/cryptroot / ext4 rw 0 0\n")
+        with self.assertRaises(gti.Fail):
+            gti.cmd_rescue_install(self.rescue_args())
+        self.assertFalse(os.path.exists(gti.CUSTOM_40))
+        # Kernel tanpa pasangan initrd.
+        with open(os.path.join(self.root, "proc/mounts"), "w") as f:
+            f.write("/dev/sda2 / ext4 rw 0 0\n")
+        os.remove(os.path.join(self.root, "vmlinuz"))
+        os.remove(os.path.join(self.root, "initrd.img"))
+        os.remove(os.path.join(self.root,
+                               "boot/initrd.img-6.8.0-1-generic"))
+        with self.assertRaises(gti.Fail):
+            gti.cmd_rescue_install(self.rescue_args())
+        self.assertFalse(os.path.exists(gti.CUSTOM_40))
+        status = gti.rescue_status_data()
+        self.assertFalse(status["detection"]["supported"])
+        self.assertTrue(status["detection"]["error"])
+
+    def test_cmdline_unsafe_fallback(self):
+        with open(gti.DEFAULT_GRUB, "w") as f:
+            f.write('GRUB_DEFAULT=0\n'
+                    'GRUB_CMDLINE_LINUX="quiet $(jahat); rm"\n'
+                    'GRUB_CMDLINE_LINUX_DEFAULT="splash"\n')
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_rescue_install(self.rescue_args())
+        self.assertIn("tidak aman disalin", buf.getvalue())
+        text = self.read_custom40()
+        self.assertNotIn("jahat", text)
+        self.assertIn("ro quiet splash", text)
+
+    def test_usb_driver_storage_detection(self):
+        base = os.path.join(self.root, "sys/bus/usb/devices")
+        os.makedirs(os.path.join(base, "1-1"))
+        os.makedirs(os.path.join(base, "1-2"))
+        with open(os.path.join(base, "1-1/product"), "w") as f:
+            f.write("Realtek Driver Storage\n")
+        with open(os.path.join(base, "1-2/product"), "w") as f:
+            f.write("USB Keyboard\n")
+        status = gti.rescue_status_data()
+        flagged = [d for d in status["usb_devices"] if d["driver_storage"]]
+        self.assertEqual(len(flagged), 1)
+        self.assertIn("Driver Storage", flagged[0]["name"])
+        self.assertTrue(any("cabut sebelum boot" in w
+                            for w in status["warnings"]))
+
+    def test_rescue_status_cli_json(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_rescue_status(argparse.Namespace())
+        data = json.loads(buf.getvalue())
+        self.assertFalse(data["installed"])
+        self.assertTrue(data["detection"]["supported"])
+        self.assertIn("rescue-install", gti.ROOT_CMDS)
+        self.assertNotIn("rescue-status", gti.ROOT_CMDS)
+
+
+class TestUsbCdIgnore(Sandbox):
+    def set_cmdline(self, linux="", default="quiet splash"):
+        with open(gti.DEFAULT_GRUB, "w") as f:
+            f.write('GRUB_DEFAULT=0\nGRUB_TIMEOUT=5\n'
+                    'GRUB_CMDLINE_LINUX="%s"\n'
+                    'GRUB_CMDLINE_LINUX_DEFAULT="%s"\n' % (linux, default))
+
+    def cmdline_value(self, key):
+        return gti._var_value(gti.read_default(), key)
+
+    def ignore_args(self, off=False):
+        return argparse.Namespace(off=off)
+
+    def test_enable_adds_token_preserves_quiet_splash_idempotent(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_usb_cd_ignore(self.ignore_args())
+        self.assertIn("Restart untuk mengujinya", buf.getvalue())
+        self.assertEqual(
+            self.cmdline_value("GRUB_CMDLINE_LINUX_DEFAULT"),
+            "quiet splash " + gti.USB_CD_PARAM)
+        self.assertIn(gti.USB_CD_PARAM, self.read_cfg())
+        status = gti.rescue_status_data()
+        self.assertTrue(status["usb_cd_ignore"]["enabled"])
+        self.assertEqual(status["usb_cd_ignore"]["parameter"],
+                         gti.USB_CD_PARAM)
+        self.assertTrue(gti.list_backups())
+        # Idempoten: tidak duplikat, tidak berubah.
+        before = gti.read_text(gti.DEFAULT_GRUB)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_usb_cd_ignore(self.ignore_args())
+        self.assertIn("sudah aktif", buf.getvalue())
+        self.assertEqual(gti.read_text(gti.DEFAULT_GRUB), before)
+        self.assertEqual(
+            self.cmdline_value("GRUB_CMDLINE_LINUX_DEFAULT")
+            .count("usb-storage.quirks="), 1)
+
+    def test_enable_merges_existing_user_quirks(self):
+        self.set_cmdline(
+            default="quiet usb-storage.quirks=1234:5678:u splash")
+        gti.cmd_usb_cd_ignore(self.ignore_args())
+        value = self.cmdline_value("GRUB_CMDLINE_LINUX_DEFAULT")
+        self.assertEqual(value.count("usb-storage.quirks="), 1)
+        self.assertIn("1234:5678:u", value)
+        self.assertIn("0bda:1a2b:i", value)
+        self.assertIn("0bda:a192:i", value)
+        self.assertTrue(value.startswith("quiet splash")
+                        or "quiet" in value.split())
+        self.assertIn("splash", value.split())
+
+    def test_already_active_in_cmdline_linux_not_duplicated(self):
+        self.set_cmdline(linux=gti.USB_CD_PARAM, default="quiet splash")
+        # grub.cfg awal belum memuatnya; sinkronisasi tetap berjalan.
+        gti.cmd_usb_cd_ignore(self.ignore_args())
+        self.assertNotIn("usb-storage.quirks",
+                         self.cmdline_value("GRUB_CMDLINE_LINUX_DEFAULT"))
+        self.assertIn(gti.USB_CD_PARAM, self.read_cfg())
+        self.assertTrue(gti.usb_cd_ignore_enabled())
+
+    def test_disable_removes_only_ours_keeps_other_quirks(self):
+        self.set_cmdline(
+            linux="usb-storage.quirks=0bda:1a2b:i,9999:8888:u",
+            default="quiet splash usb-storage.quirks=0bda:a192:i,"
+                    "1234:5678:u")
+        gti.cmd_usb_cd_ignore(self.ignore_args(off=True))
+        self.assertEqual(self.cmdline_value("GRUB_CMDLINE_LINUX"),
+                         "usb-storage.quirks=9999:8888:u")
+        self.assertEqual(
+            self.cmdline_value("GRUB_CMDLINE_LINUX_DEFAULT"),
+            "quiet splash usb-storage.quirks=1234:5678:u")
+        cfg = self.read_cfg()
+        self.assertNotIn("0bda:1a2b:i", cfg)
+        self.assertNotIn("0bda:a192:i", cfg)
+        self.assertIn("1234:5678:u", cfg)
+        self.assertFalse(gti.rescue_status_data()
+                         ["usb_cd_ignore"]["enabled"])
+        # Idempoten mati.
+        before = gti.read_text(gti.DEFAULT_GRUB)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_usb_cd_ignore(self.ignore_args(off=True))
+        self.assertIn("sudah mati", buf.getvalue())
+        self.assertEqual(gti.read_text(gti.DEFAULT_GRUB), before)
+
+    def test_unsafe_cmdline_rejected_unchanged(self):
+        for linux, default in (("quiet $(jahat)", "splash"),
+                               ("", 'quiet "splash"'),
+                               ("", "quiet `id`")):
+            self.set_cmdline(linux=linux, default=default)
+            before = gti.read_text(gti.DEFAULT_GRUB)
+            before_cfg = self.read_cfg()
+            with self.assertRaises(gti.Fail):
+                gti.cmd_usb_cd_ignore(self.ignore_args())
+            self.assertEqual(gti.read_text(gti.DEFAULT_GRUB), before)
+            self.assertEqual(self.read_cfg(), before_cfg)
+            with self.assertRaises(gti.Fail):
+                gti.cmd_usb_cd_ignore(self.ignore_args(off=True))
+            self.assertEqual(gti.read_text(gti.DEFAULT_GRUB), before)
+
+    def test_rollback_on_mkconfig_failure(self):
+        self.write_custom40(USER_CUSTOM)
+        gti.cmd_rescue_install(self.rescue_args())
+        before_default = gti.read_text(gti.DEFAULT_GRUB)
+        before_custom = self.read_custom40()
+        before_cfg = self.read_cfg()
+        self.write_mkconfig(ok=False)
+        with self.assertRaises(gti.Fail):
+            gti.cmd_usb_cd_ignore(self.ignore_args())
+        self.assertEqual(gti.read_text(gti.DEFAULT_GRUB), before_default)
+        self.assertEqual(self.read_custom40(), before_custom)
+        self.assertEqual(self.read_cfg(), before_cfg)
+
+    def test_rescue_block_regenerated_with_and_without_token(self):
+        gti.cmd_rescue_install(self.rescue_args("x", "y", "z"))
+        self.assertNotIn("usb-storage.quirks", self.read_custom40())
+        gti.cmd_usb_cd_ignore(self.ignore_args())
+        text = self.read_custom40()
+        self.assertIn("--hotkey=x", text)  # hotkey lama dipertahankan
+        g_lines = [l for l in text.splitlines()
+                   if "gfxpayload" not in l and "linux /vmlinuz" in l]
+        self.assertTrue(g_lines)
+        for line in g_lines:  # entri G dan T
+            self.assertIn("0bda:1a2b:i", line)
+            self.assertIn("0bda:a192:i", line)
+        cfg = self.read_cfg()
+        self.assertIn("gti-penyelamat-g", cfg)
+        gti.cmd_usb_cd_ignore(self.ignore_args(off=True))
+        self.assertNotIn("usb-storage.quirks", self.read_custom40())
+        self.assertNotIn("0bda:1a2b:i", self.read_cfg())
+        self.assertIn("--hotkey=x", self.read_custom40())
+
+    def test_reset_keeps_usb_cd_ignore(self):
+        gti.cmd_usb_cd_ignore(self.ignore_args())
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_reset(argparse.Namespace())
+        self.assertIn("tetap aktif", buf.getvalue())
+        self.assertTrue(gti.usb_cd_ignore_enabled())
+        self.assertIn(gti.USB_CD_PARAM, self.read_cfg())
+
+    def test_status_json_and_root_cmd(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_rescue_status(argparse.Namespace())
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["usb_cd_ignore"],
+                         {"enabled": False,
+                          "parameter": gti.USB_CD_PARAM})
+        self.assertIn("usb-cd-ignore", gti.ROOT_CMDS)
+
+
+class _FakeResponse:
+    def __init__(self, body, url, status=200):
+        self._body = body
+        self._url = url
+        self.status = status
+        self._pos = 0
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            chunk = self._body[self._pos:]
+            self._pos = len(self._body)
+            return chunk
+        chunk = self._body[self._pos:self._pos + n]
+        self._pos += len(chunk)
+        return chunk
+
+    def geturl(self):
+        return self._url
+
+    def close(self):
+        pass
+
+
+def _release_payload(version="1.2.0", body=b"\x7fELF-appimage-baru",
+                     digest=True, sha_asset=False, asset_name=None,
+                     url=None, notes="Perbaikan penting."):
+    name = asset_name or ("Pemasang-Tema-GRUB-%s-x86_64.AppImage" % version)
+    asset = {"name": name, "size": len(body),
+             "browser_download_url": url or (
+                 "https://github.com/dumyryzen203/Pemasang-Tema-GRUB/"
+                 "releases/download/v%s/%s" % (version, name))}
+    if digest:
+        asset["digest"] = "sha256:" + hashlib.sha256(body).hexdigest()
+    assets = [asset]
+    if sha_asset:
+        assets.append({
+            "name": name + ".sha256", "size": 90,
+            "browser_download_url": (
+                "https://github.com/dumyryzen203/Pemasang-Tema-GRUB/"
+                "releases/download/v%s/%s.sha256" % (version, name))})
+    payload = {"tag_name": "v" + version, "body": notes,
+               "html_url": ("https://github.com/dumyryzen203/"
+                            "Pemasang-Tema-GRUB/releases/tag/v" + version),
+               "assets": assets}
+    return payload, body
+
+
+def _mock_opener(payload, body, sha_body=None, final_url=None):
+    def opener(url, timeout):
+        if url == gti.UPDATE_API_URL:
+            releases = payload if isinstance(payload, list) else [payload]
+            return _FakeResponse(json.dumps(releases).encode(), url)
+        if url.endswith(".sha256"):
+            return _FakeResponse(sha_body or b"", final_url or url)
+        return _FakeResponse(body, final_url or url)
+    return opener
+
+
+class TestUpdate(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.saved_euid = gti._euid
+        gti._euid = lambda: 1000
+        self.saved_appimage_env = os.environ.pop("APPIMAGE", None)
+
+    def tearDown(self):
+        gti._euid = self.saved_euid
+        os.environ.pop("APPIMAGE", None)
+        if self.saved_appimage_env:
+            os.environ["APPIMAGE"] = self.saved_appimage_env
+        super().tearDown()
+
+    def test_version_compare_and_latest(self):
+        self.assertEqual(gti._parse_version("v1.10.2"), (1, 10, 2))
+        self.assertIsNone(gti._parse_version("rilis-1"))
+        payload, body = _release_payload(version=gti.VERSION)
+        data = gti.update_check_data(opener=_mock_opener(payload, body))
+        self.assertFalse(data["available"])
+        self.assertIsNone(data["error"])
+        payload, body = _release_payload(version="0.9.0")
+        data = gti.update_check_data(opener=_mock_opener(payload, body))
+        self.assertFalse(data["available"])  # downgrade tidak ditawarkan
+        payload, body = _release_payload(version="1.2.0")
+        data = gti.update_check_data(opener=_mock_opener(payload, body))
+        self.assertTrue(data["available"])
+        self.assertTrue(data["can_install"])
+        self.assertEqual(data["size"], len(body))
+        self.assertIn("Perbaikan", data["notes"])
+
+    def test_non_version_release_ignored_highest_version_wins(self):
+        # Repo bisa memuat rilis paket non-versi sebagai rilis terbaru;
+        # itu tidak boleh menghalangi pembaruan versi aplikasi.
+        payload, body = _release_payload(version="1.2.0")
+        older, _ = _release_payload(version="1.1.5")
+        paket = {"tag_name": "Paket_Aplikasi_dan_Tema", "body": "tema",
+                 "html_url": "https://github.com/dumyryzen203/"
+                             "Pemasang-Tema-GRUB/releases/tag/paket",
+                 "assets": []}
+        draft, _ = _release_payload(version="9.9.9")
+        draft["draft"] = True
+        data = gti.update_check_data(
+            opener=_mock_opener([paket, older, draft, payload], body))
+        self.assertTrue(data["available"])
+        self.assertEqual(data["latest"], "1.2.0")
+        self.assertTrue(data["can_install"])
+        # Hanya rilis non-versi: belum ada rilis versi aplikasi.
+        data = gti.update_check_data(opener=_mock_opener([paket], body))
+        self.assertFalse(data["available"])
+        self.assertIn("Belum ada rilis versi", data["error"])
+
+    def test_no_release_404_and_network_error(self):
+        def opener404(url, timeout):
+            raise gti.urllib.error.HTTPError(url, 404, "Not Found",
+                                             None, None)
+        data = gti.update_check_data(opener=opener404)
+        self.assertFalse(data["available"])
+        self.assertIn("Belum ada rilis", data["error"])
+
+        def opener_down(url, timeout):
+            raise gti.urllib.error.URLError("tidak ada jaringan")
+        data = gti.update_check_data(opener=opener_down)
+        self.assertIn("Tidak dapat memeriksa", data["error"])
+
+    def test_wrong_asset_and_evil_url_rejected(self):
+        payload, body = _release_payload(asset_name="aplikasi-lain.AppImage")
+        data = gti.update_check_data(opener=_mock_opener(payload, body))
+        self.assertFalse(data["available"])
+        self.assertIn("tidak ditemukan", data["error"])
+        payload, body = _release_payload(
+            url="https://jahat.example/Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage")
+        data = gti.update_check_data(opener=_mock_opener(payload, body))
+        self.assertFalse(data["available"])
+        self.assertIn("repo resmi", data["error"])
+        # Redirect akhir ke host asing juga ditolak saat unduh.
+        payload, body = _release_payload()
+        target = os.path.join(self.root, "Aplikasi.AppImage")
+        with open(target, "wb") as f:
+            f.write(b"\x7fELF-lama")
+        os.environ["APPIMAGE"] = target
+        with self.assertRaises(gti.Fail):
+            gti.perform_update(opener=_mock_opener(
+                payload, body,
+                final_url="https://jahat.example/evil.AppImage"))
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), b"\x7fELF-lama")
+
+    def test_digest_ok_replaces_atomically_with_backup(self):
+        payload, body = _release_payload()
+        target = os.path.join(self.root, "Pemasang-Tema-GRUB.AppImage")
+        with open(target, "wb") as f:
+            f.write(b"\x7fELF-versi-lama")
+        os.chmod(target, 0o755)
+        os.environ["APPIMAGE"] = target
+        result = gti.perform_update(opener=_mock_opener(payload, body))
+        self.assertTrue(result["updated"])
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), body)
+        self.assertTrue(os.access(target, os.X_OK))
+        backup = target + ".bak-" + gti.VERSION
+        with open(backup, "rb") as f:
+            self.assertEqual(f.read(), b"\x7fELF-versi-lama")
+        leftovers = [n for n in os.listdir(self.root)
+                     if n.startswith(".gti-update-")]
+        self.assertEqual(leftovers, [])
+
+    def test_digest_mismatch_keeps_old(self):
+        payload, body = _release_payload()
+        payload["assets"][0]["digest"] = "sha256:" + "0" * 64
+        target = os.path.join(self.root, "Aplikasi.AppImage")
+        with open(target, "wb") as f:
+            f.write(b"\x7fELF-lama")
+        os.environ["APPIMAGE"] = target
+        with self.assertRaises(gti.Fail):
+            gti.perform_update(opener=_mock_opener(payload, body))
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), b"\x7fELF-lama")
+        self.assertFalse(os.path.exists(target + ".bak-" + gti.VERSION))
+
+    def test_no_digest_no_sha_asset_refused_and_sha_asset_ok(self):
+        payload, body = _release_payload(digest=False)
+        data = gti.update_check_data(opener=_mock_opener(payload, body))
+        self.assertTrue(data["available"])
+        self.assertFalse(data["can_install"])
+        self.assertIn("SHA-256", data["error"])
+        with self.assertRaises(gti.Fail):
+            gti.perform_update(opener=_mock_opener(payload, body))
+        payload, body = _release_payload(digest=False, sha_asset=True)
+        sha_body = ("%s  %s\n" % (
+            hashlib.sha256(body).hexdigest(),
+            payload["assets"][0]["name"])).encode()
+        data = gti.update_check_data(
+            opener=_mock_opener(payload, body, sha_body=sha_body))
+        self.assertTrue(data["can_install"])
+        self.assertEqual(data["sha256_source"], "sha256-asset")
+
+    def test_non_appimage_downloads_to_downloads(self):
+        payload, body = _release_payload()
+        home = os.path.join(self.root, "home")
+        os.makedirs(os.path.join(home, "Downloads"))
+        saved_home = os.environ.get("HOME")
+        os.environ["HOME"] = home
+        try:
+            result = gti.perform_update(opener=_mock_opener(payload, body))
+        finally:
+            if saved_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = saved_home
+        self.assertTrue(result["updated"])
+        self.assertEqual(os.path.dirname(result["path"]),
+                         os.path.join(home, "Downloads"))
+        with open(result["path"], "rb") as f:
+            self.assertEqual(f.read(), body)
+        self.assertTrue(os.access(result["path"], os.X_OK))
+
+    def test_root_rejected_and_not_root_cmd(self):
+        gti._euid = lambda: 0
+        with self.assertRaises(gti.Fail):
+            gti.perform_update(opener=_mock_opener(*_release_payload()))
+        with self.assertRaises(gti.Fail):
+            gti.cmd_update(argparse.Namespace(yes=True))
+        self.assertNotIn("update", gti.ROOT_CMDS)
+        self.assertNotIn("update-check", gti.ROOT_CMDS)
+
+
+
 # ------------------------------------------------------------------ GUI stub
 class _Stub:
     def __init__(self, *a, **k):
         self._text = k.get("label", "")
         self._items = []
         self._active = -1
+        self._pages = []
+        self._sensitive = True
+
+    def append_page(self, child, label):
+        self._pages.append((child, label))
+
+    def set_sensitive(self, value):
+        self._sensitive = bool(value)
 
     def __getattr__(self, name):
         def method(*a, **k):
@@ -618,6 +1477,12 @@ class _Stub:
 
     def set_text(self, text):
         self._text = text
+
+    def set_label(self, text):
+        self._text = text
+
+    def get_label(self):
+        return self._text
 
     def get_text(self):
         return self._text
@@ -740,6 +1605,31 @@ class TestGuiStub(Sandbox):
             rc = gti.run_gui()
             self.assertEqual(rc, 0)
             win = gtk.Window.instances[-1]
+            tab_labels = [label._text for _child, label
+                          in win.controls._pages]
+            self.assertIn("Penyelamat", tab_labels)
+            self.assertIn("Pembaruan", tab_labels)
+            self.assertEqual(win.hotkey_entries["g"].get_text(), "g")
+            self.assertFalse(win.btn_update_download._sensitive)
+            # Tombol abaikan mode CD: label mengikuti status.
+            self.assertEqual(win.btn_usb_cd.get_label(),
+                             "Abaikan mode CD driver WiFi USB")
+            self.assertFalse(win.usb_cd_enabled)
+            gti.cmd_usb_cd_ignore(argparse.Namespace(off=False))
+            # run_json asli menjalankan subproses di sistem sungguhan;
+            # beri data status sandbox langsung ke callback-nya.
+            win.run_json = lambda argv, root, cb: cb(
+                gti.rescue_status_data())
+            win.load_rescue()
+            self.assertTrue(win.usb_cd_enabled)
+            self.assertEqual(win.btn_usb_cd.get_label(),
+                             "Matikan abaikan mode CD driver")
+            self.assertIn("AKTIF", win.usb_cd_status.get_text())
+            # Entri penyelamat tidak bisa di-uncheck di tab Urutan.
+            win.ostore.append([True, "Penyelamat [G]", "Entri",
+                               gti.RESCUE_IDS[0]])
+            win.on_toggle_entry(None, "0")
+            self.assertTrue(win.ostore.rows[0][0])
             # Alur pasang dari arsip: ekstrak sebagai pengguna, lalu perintah
             # admin menerima folder hasil ekstrak + cleanup-temp.
             zpath = os.path.join(self.root, "tema-gui.zip")
