@@ -1,4 +1,4 @@
-# Pemasang Tema GRUB 1.1.1
+# Pemasang Tema GRUB 1.2.0
 
 > **Peringatan — gunakan atas risiko Anda sendiri.**
 > Aplikasi ini mengubah konfigurasi boot (`/etc/default/grub`,
@@ -14,8 +14,8 @@
 > memulihkan GRUB sebelum mengubah tema atau urutan menu boot.
 
 Memasang tema GRUB dari arsip (`.tar`, `.tar.gz`, `.tar.xz`, `.zip`) atau
-folder, mengatur urutan dan penyembunyian entri menu boot, memasang
-**entri penyelamat hotkey** untuk boot bermasalah, dan memperbarui
+folder, mengatur urutan, penyembunyian, dan ganti nama entri menu boot,
+memasang **entri penyelamat hotkey** untuk boot bermasalah, dan memperbarui
 aplikasi sendiri dari GitHub Releases — dengan cadangan otomatis
 sebelum setiap perubahan konfigurasi boot.
 
@@ -23,7 +23,7 @@ sebelum setiap perubahan konfigurasi boot.
 
 1. Beri izin eksekusi: klik kanan berkas AppImage → Properti → Izin →
    centang "Izinkan menjalankan berkas sebagai program"
-   (atau `chmod +x Pemasang-Tema-GRUB-1.1.1-x86_64.AppImage`).
+   (atau `chmod +x Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage`).
 2. Klik dua kali. Pilih arsip/folder tema, lalu **Pasang tema**.
 3. Kata sandi admin diminta saat perubahan diterapkan. Restart untuk
    melihat tema baru.
@@ -36,12 +36,41 @@ Syarat di komputer:
   menampilkan pesan cara memasangnya.
 - FUSE untuk menjalankan AppImage (sama seperti AppImage lain). Bila
   AppImage tidak bisa jalan karena FUSE, jalankan dari terminal dengan
-  `./Pemasang-Tema-GRUB-1.1.1-x86_64.AppImage --appimage-extract-and-run`.
+  `./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage --appimage-extract-and-run`.
 
 Simpan AppImage di folder yang hanya bisa ditulis akun Anda sendiri
 (misalnya folder Rumah/Downloads milik Anda), bukan folder bersama,
 karena berkas ini dijalankan sebagai admin setelah Anda memasukkan
 kata sandi.
+
+## Urutan, sembunyi & ganti nama entri (tab Urutan menu boot)
+
+Tab **Urutan menu boot** mengatur entri menu GRUB tanpa menghapus
+apa pun — semua perubahan reversibel:
+
+- **Urutan**: tombol Naik/Turun/Jadikan utama. Entri paling atas
+  menjadi default boot bila `GRUB_DEFAULT=0`.
+- **Sembunyikan**: hilangkan centang **Tampil**, lalu **Terapkan ke
+  GRUB**. Entri (termasuk submenu seperti **Advanced options for
+  Ubuntu**) tidak muncul lagi saat booting ulang, tetapi **tidak
+  dihapus** — entri tetap terdaftar di tab ini, centang lagi dan
+  terapkan untuk menampilkannya kembali utuh beserta isinya.
+- **Ganti nama**: klik dua kali nama entri, ketik nama baru, lalu
+  **Terapkan ke GRUB**. Tombol **Kembalikan nama asli** mengembalikan
+  nama entri terpilih ke nama bawaannya. Nama harus 1-120 karakter
+  tanpa tanda kutip, `$`, `` ` ``, `\`, atau baris baru.
+- Pengaturan bertahan setelah update kernel/GRUB (hook apt
+  menerapkannya ulang pada `grub.cfg` hasil regenerasi), cadangan
+  dibuat otomatis sebelum perubahan, dan **Reset urutan**
+  mengembalikan urutan bawaan, menampilkan semua entri, dan
+  mengembalikan semua nama ke nama asli.
+- Entri penyelamat hotkey tidak bisa disembunyikan atau diganti nama
+  (judulnya memuat petunjuk hotkey). Minimal satu entri harus tampil.
+- Dari terminal: `entries` (JSON: judul tampil, `original_title`,
+  `renamed`, tersembunyi/tidak), `set-order --data JSON` dengan
+  `{"order": [...], "hidden": [...], "renames": {key: nama}}`
+  (`renames` boleh absen untuk mempertahankan ganti nama lama),
+  `reset-order`, dan `reapply`.
 
 ## Entri Penyelamat hotkey (tab Penyelamat)
 
@@ -91,7 +120,8 @@ Cara kerja & keamanan:
   entri penyelamat sebelum dipasang; bila gagal, keadaan sebelumnya
   dikembalikan persis. Aplikasi tidak pernah menjalankan
   `grub-install` dan tidak mengubah fstab/UUID/EFI/Secure Boot.
-- Entri penyelamat tidak bisa disembunyikan dari tab Urutan menu boot,
+- Entri penyelamat tidak bisa disembunyikan/diganti nama dari tab
+  Urutan menu boot,
   dan hook apt menjaganya tetap ada/tampil setelah update kernel/GRUB.
   Cadangan ikut memuat `40_custom`; "Kembalikan ke bawaan" juga
   menghapus entri penyelamat (entri custom lain dipertahankan).
@@ -195,7 +225,7 @@ Bila ada perbaikan, aplikasi bisa diperbarui dari dalam aplikasi:
 Tab **Cadangan** → **Hapus helper admin & hook apt**, atau dari terminal:
 
 ```sh
-./Pemasang-Tema-GRUB-1.1.1-x86_64.AppImage uninstall-helper
+./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage uninstall-helper
 ```
 
 Tema, cadangan, pengaturan urutan menu, dan entri penyelamat tidak
@@ -207,19 +237,21 @@ Untuk mengembalikan GRUB ke tampilan bawaan, gunakan tab Cadangan →
 ## Mode terminal
 
 ```sh
-./Pemasang-Tema-GRUB-1.1.1-x86_64.AppImage --help
-./Pemasang-Tema-GRUB-1.1.1-x86_64.AppImage install tema.tar.gz
-./Pemasang-Tema-GRUB-1.1.1-x86_64.AppImage list
-./Pemasang-Tema-GRUB-1.1.1-x86_64.AppImage entries
-./Pemasang-Tema-GRUB-1.1.1-x86_64.AppImage backup
-./Pemasang-Tema-GRUB-1.1.1-x86_64.AppImage restore ID-CADANGAN
-./Pemasang-Tema-GRUB-1.1.1-x86_64.AppImage reset
-./Pemasang-Tema-GRUB-1.1.1-x86_64.AppImage rescue-status
-./Pemasang-Tema-GRUB-1.1.1-x86_64.AppImage rescue-install [--hotkey-g g] [--hotkey-t t] [--hotkey-r r]
-./Pemasang-Tema-GRUB-1.1.1-x86_64.AppImage rescue-remove
-./Pemasang-Tema-GRUB-1.1.1-x86_64.AppImage usb-cd-ignore [--off]
-./Pemasang-Tema-GRUB-1.1.1-x86_64.AppImage update-check
-./Pemasang-Tema-GRUB-1.1.1-x86_64.AppImage update [--yes]
+./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage --help
+./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage install tema.tar.gz
+./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage list
+./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage entries
+./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage set-order --data '{"order":[],"hidden":[],"renames":{}}'
+./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage reset-order
+./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage backup
+./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage restore ID-CADANGAN
+./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage reset
+./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage rescue-status
+./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage rescue-install [--hotkey-g g] [--hotkey-t t] [--hotkey-r r]
+./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage rescue-remove
+./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage usb-cd-ignore [--off]
+./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage update-check
+./Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage update [--yes]
 ```
 
 Perintah yang mengubah konfigurasi boot meminta hak admin sendiri

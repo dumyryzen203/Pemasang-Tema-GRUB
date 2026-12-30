@@ -233,6 +233,7 @@ class TestUtil(Sandbox):
         self.assertEqual(st["hidden"], [])
         self.assertEqual(st["titles"], {"a": "A"})
         self.assertEqual(st["cfg_sha"], "")
+        self.assertEqual(st["renames"], {})
 
 
 class TestArchive(Sandbox):
@@ -615,6 +616,230 @@ class TestOrderAndRestore(Sandbox):
             gti.cmd_reapply(argparse.Namespace(if_changed=False))
         with open(gti.LOG_FILE) as f:
             self.assertIn("reapply GAGAL", f.read())
+
+
+ADV_KEY = "gnulinux-advanced-" + ROOT_UUID  # UUID fiktif untuk tes
+ADV_CFG = """set default=0
+menuentry 'Ubuntu' --class ubuntu --class gnu-linux --class gnu --class os $menuentry_id_option 'gnulinux-simple-%(u)s' {
+    linux /vmlinuz root=UUID=%(u)s ro quiet splash
+    initrd /initrd.img
+}
+submenu 'Advanced options for Ubuntu' $menuentry_id_option 'gnulinux-advanced-%(u)s' {
+    menuentry 'Ubuntu, with Linux 6.8.0-1-generic' --class ubuntu $menuentry_id_option 'gnulinux-6.8.0-1-generic-advanced-%(u)s' {
+        linux /vmlinuz-6.8.0-1-generic root=UUID=%(u)s ro quiet splash
+        initrd /initrd.img-6.8.0-1-generic
+    }
+    menuentry 'Ubuntu, with Linux 6.8.0-1-generic (recovery mode)' --class ubuntu $menuentry_id_option 'gnulinux-6.8.0-1-generic-recovery-%(u)s' {
+        linux /vmlinuz-6.8.0-1-generic root=UUID=%(u)s ro recovery nomodeset
+        initrd /initrd.img-6.8.0-1-generic
+    }
+}
+menuentry 'Windows Boot Manager (on /dev/sda1)' --class windows --class os $menuentry_id_option 'osprober-efi-1234-ABCD' {
+    chainloader /EFI/Microsoft/Boot/bootmgfw.efi
+}
+""" % {"u": ROOT_UUID}
+
+
+class TestRenameHideAdvanced(Sandbox):
+    def use_adv_cfg(self):
+        with open(self.cfg_src, "w") as f:
+            f.write(ADV_CFG)
+        with open(gti.cfg_path(), "w") as f:
+            f.write(ADV_CFG)
+
+    def set_order(self, order, hidden, renames="absen"):
+        d = {"order": order, "hidden": hidden}
+        if renames != "absen":
+            d["renames"] = renames
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_set_order(argparse.Namespace(data=json.dumps(d)))
+        return buf.getvalue()
+
+    def entries_rows(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_entries(argparse.Namespace())
+        return {r["key"]: r
+                for r in json.loads(buf.getvalue())["entries"]}
+
+    def test_hide_advanced_submenu_show_again_intact(self):
+        self.use_adv_cfg()
+        order = ["gnulinux-simple-" + ROOT_UUID, ADV_KEY,
+                 "osprober-efi-1234-ABCD"]
+        self.set_order(order, [ADV_KEY], {})
+        cfg = self.read_cfg()
+        self.assertNotIn("Advanced options for Ubuntu", cfg)
+        self.assertNotIn("recovery mode", cfg)
+        self.assertIn("Ubuntu", cfg)
+        rows = self.entries_rows()
+        self.assertTrue(rows[ADV_KEY]["hidden"])
+        self.assertEqual(rows[ADV_KEY]["type"], "submenu")
+        self.assertEqual(rows[ADV_KEY]["original_title"],
+                         "Advanced options for Ubuntu")
+        # Update kernel membuat ulang grub.cfg utuh; reapply
+        # menyembunyikan lagi tanpa menghapus apa pun.
+        with open(gti.cfg_path(), "w") as f:
+            f.write(ADV_CFG)
+        gti.cmd_reapply(argparse.Namespace(if_changed=False))
+        self.assertNotIn("Advanced options for Ubuntu", self.read_cfg())
+        # Centang lagi: tampil kembali utuh beserta anak-anaknya.
+        self.set_order(order, [], {})
+        cfg = self.read_cfg()
+        self.assertIn("submenu 'Advanced options for Ubuntu'", cfg)
+        self.assertIn("Ubuntu, with Linux 6.8.0-1-generic'", cfg)
+        self.assertIn("(recovery mode)'", cfg)
+        self.assertIn("linux /vmlinuz-6.8.0-1-generic root=UUID=%s "
+                      "ro recovery nomodeset" % ROOT_UUID, cfg)
+        self.assertFalse(self.entries_rows()[ADV_KEY]["hidden"])
+
+    def test_rename_entry_submenu_and_if_block(self):
+        self.set_order(
+            ["mint", "advanced", "windows", "uefi"], [],
+            {"mint": "Mint Saya", "advanced": "Pilihan Lain",
+             "uefi": "Firmware UEFI"})
+        cfg = self.read_cfg()
+        self.assertIn("menuentry 'Mint Saya' --class linux --id mint", cfg)
+        self.assertIn("submenu 'Pilihan Lain' --id advanced", cfg)
+        self.assertIn("menuentry 'Firmware UEFI' --id uefi", cfg)
+        # Isi blok selain judul persis seperti semula.
+        self.assertIn("menuentry 'Linux Mint (recovery)'", cfg)
+        self.assertIn("linux /vmlinuz root=/dev/sda1", cfg)
+        self.assertIn("fwsetup", cfg)
+        rows = self.entries_rows()
+        self.assertEqual(rows["mint"]["title"], "Mint Saya")
+        self.assertEqual(rows["mint"]["original_title"], "Linux Mint")
+        self.assertTrue(rows["mint"]["renamed"])
+        self.assertFalse(rows["windows"]["renamed"])
+        self.assertEqual(rows["windows"]["original_title"], "Windows")
+
+    def test_rename_and_hidden_together_then_show_new_name(self):
+        self.use_adv_cfg()
+        order = ["gnulinux-simple-" + ROOT_UUID, ADV_KEY,
+                 "osprober-efi-1234-ABCD"]
+        self.set_order(order, [ADV_KEY], {ADV_KEY: "Kernel Lain"})
+        self.assertNotIn("Kernel Lain", self.read_cfg())
+        rows = self.entries_rows()
+        self.assertEqual(rows[ADV_KEY]["title"], "Kernel Lain")
+        self.assertEqual(rows[ADV_KEY]["original_title"],
+                         "Advanced options for Ubuntu")
+        self.assertTrue(rows[ADV_KEY]["hidden"])
+        self.assertTrue(rows[ADV_KEY]["renamed"])
+        self.set_order(order, [], {ADV_KEY: "Kernel Lain"})
+        cfg = self.read_cfg()
+        self.assertIn("submenu 'Kernel Lain'", cfg)
+        self.assertIn("(recovery mode)'", cfg)
+
+    def test_restore_original_name_and_cli_without_renames_keeps(self):
+        self.set_order(["mint", "advanced", "windows", "uefi"], [],
+                       {"mint": "Mint Saya"})
+        self.assertIn("Mint Saya", self.read_cfg())
+        # CLI tanpa "renames" mempertahankan ganti nama lama.
+        self.set_order(["mint", "advanced", "windows", "uefi"], [])
+        self.assertIn("Mint Saya", self.read_cfg())
+        self.assertEqual(gti.load_state()["renames"],
+                         {"mint": "Mint Saya"})
+        # Nama sama dengan judul asli = kembali ke nama asli.
+        self.set_order(["mint", "advanced", "windows", "uefi"], [],
+                       {"mint": "Linux Mint"})
+        self.assertEqual(gti.load_state()["renames"], {})
+        self.assertIn("menuentry 'Linux Mint'", self.read_cfg())
+
+    def test_invalid_names_rejected_no_change(self):
+        before = self.read_cfg()
+        for bad in ("", "   ", "a'b", 'a"b', "a$b", "a`b", "a\\b",
+                    "a\nb", "x" * 121, 123, None):
+            with self.assertRaises(gti.Fail):
+                self.set_order(["mint"], [], {"mint": bad})
+            self.assertEqual(self.read_cfg(), before)
+            self.assertFalse(gti.is_custom(gti.load_state()))
+
+    def test_rescue_rename_dropped_with_warning(self):
+        gti.cmd_rescue_install(self.rescue_args())
+        out = self.set_order(
+            [], [], {gti.RESCUE_IDS[0]: "Nama Baru", "mint": "Mint Saya"})
+        self.assertIn("tidak boleh diganti nama", out)
+        self.assertEqual(gti.load_state()["renames"],
+                         {"mint": "Mint Saya"})
+        self.assertIn("[G]", self.read_cfg())
+        self.assertNotIn("Nama Baru", self.read_cfg())
+
+    def test_reset_order_clears_renames_and_hidden(self):
+        self.set_order(["mint", "advanced", "windows", "uefi"],
+                       ["advanced"], {"mint": "Mint Saya"})
+        self.assertTrue(os.path.isfile(gti.APT_HOOK))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            gti.cmd_reset_order(argparse.Namespace())
+        self.assertIn("nama aslinya", buf.getvalue())
+        cfg = self.read_cfg()
+        self.assertIn("menuentry 'Linux Mint'", cfg)
+        self.assertIn("submenu 'Pilihan lanjutan'", cfg)
+        self.assertFalse(gti.is_custom(gti.load_state()))
+        self.assertFalse(os.path.exists(gti.APT_HOOK))
+
+    def test_rename_survives_regeneration_and_reapply_idempotent(self):
+        self.use_adv_cfg()
+        order = ["gnulinux-simple-" + ROOT_UUID, ADV_KEY,
+                 "osprober-efi-1234-ABCD"]
+        self.set_order(order, [], {ADV_KEY: "Kernel Lain"})
+        # grub.cfg dibuat ulang dari nol (update kernel), lalu reapply.
+        with open(gti.cfg_path(), "w") as f:
+            f.write(ADV_CFG)
+        gti.cmd_reapply(argparse.Namespace(if_changed=False))
+        cfg = self.read_cfg()
+        self.assertIn("submenu 'Kernel Lain'", cfg)
+        self.assertIn("(recovery mode)'", cfg)
+        # Reapply lagi pada cfg yang sudah ter-rename: judul asli di
+        # pengaturan tidak boleh tertimpa nama baru.
+        st = gti.load_state()
+        again = gti.apply_state(cfg, st)
+        self.assertIn("submenu 'Kernel Lain'", again)
+        self.assertEqual(st["titles"][ADV_KEY],
+                         "Advanced options for Ubuntu")
+
+    def test_grub_default_warning_on_rename(self):
+        self.use_adv_cfg()
+        with open(gti.DEFAULT_GRUB) as f:
+            text = f.read()
+        with open(gti.DEFAULT_GRUB, "w") as f:
+            f.write(text.replace(
+                "GRUB_DEFAULT=0",
+                'GRUB_DEFAULT="Advanced options for Ubuntu"'))
+        out = self.set_order([], [], {ADV_KEY: "Kernel Lain"})
+        self.assertIn("GRUB_DEFAULT", out)
+        self.assertIn("diganti nama", out)
+
+    def test_clean_state_renames_and_hook_with_rename_only(self):
+        st = gti._clean_state({"renames": {
+            "mint": " Mint Saya ", "windows": "a'b",
+            gti.RESCUE_IDS[0]: "Baru", "uefi": ""}})
+        self.assertEqual(st["renames"], {"mint": "Mint Saya"})
+        self.assertTrue(gti.is_custom(st))
+        self.set_order(["mint", "advanced", "windows", "uefi"], [],
+                       {"mint": "Mint Saya"})
+        self.assertTrue(os.path.isfile(gti.APT_HOOK))
+
+    def test_rename_entry_without_id_keeps_identity(self):
+        cfg = ("menuentry 'Entri Saya' {\n    true\n}\n"
+               "menuentry 'Linux Mint' --id mint {\n"
+               "    linux /vmlinuz root=/dev/sda1\n}\n")
+        with open(self.cfg_src, "w") as f:
+            f.write(cfg)
+        with open(gti.cfg_path(), "w") as f:
+            f.write(cfg)
+        self.set_order(["t:Entri Saya", "mint"], [],
+                       {"t:Entri Saya": "Entri Baru"})
+        self.assertIn("menuentry 'Entri Baru'", self.read_cfg())
+        rows = self.entries_rows()
+        self.assertEqual(rows["t:Entri Saya"]["title"], "Entri Baru")
+        self.assertEqual(rows["t:Entri Saya"]["original_title"],
+                         "Entri Saya")
+        self.assertTrue(rows["t:Entri Saya"]["renamed"])
+        # Terapkan lagi dari daftar itu (seperti GUI): tetap menempel.
+        self.set_order(["t:Entri Saya", "mint"], [],
+                       {"t:Entri Saya": "Entri Baru"})
+        self.assertIn("menuentry 'Entri Baru'", self.read_cfg())
 
 
 class TestPrivilegedCommand(Sandbox):
@@ -1249,7 +1474,7 @@ class _FakeResponse:
         pass
 
 
-def _release_payload(version="1.2.0", body=b"\x7fELF-appimage-baru",
+def _release_payload(version="1.3.0", body=b"\x7fELF-appimage-baru",
                      digest=True, sha_asset=False, asset_name=None,
                      url=None, notes="Perbaikan penting."):
     name = asset_name or ("Pemasang-Tema-GRUB-%s-x86_64.AppImage" % version)
@@ -1308,7 +1533,7 @@ class TestUpdate(Sandbox):
         payload, body = _release_payload(version="0.9.0")
         data = gti.update_check_data(opener=_mock_opener(payload, body))
         self.assertFalse(data["available"])  # downgrade tidak ditawarkan
-        payload, body = _release_payload(version="1.2.0")
+        payload, body = _release_payload(version="1.3.0")
         data = gti.update_check_data(opener=_mock_opener(payload, body))
         self.assertTrue(data["available"])
         self.assertTrue(data["can_install"])
@@ -1318,7 +1543,7 @@ class TestUpdate(Sandbox):
     def test_non_version_release_ignored_highest_version_wins(self):
         # Repo bisa memuat rilis paket non-versi sebagai rilis terbaru;
         # itu tidak boleh menghalangi pembaruan versi aplikasi.
-        payload, body = _release_payload(version="1.2.0")
+        payload, body = _release_payload(version="1.3.0")
         older, _ = _release_payload(version="1.1.5")
         paket = {"tag_name": "Paket_Aplikasi_dan_Tema", "body": "tema",
                  "html_url": "https://github.com/dumyryzen203/"
@@ -1329,7 +1554,7 @@ class TestUpdate(Sandbox):
         data = gti.update_check_data(
             opener=_mock_opener([paket, older, draft, payload], body))
         self.assertTrue(data["available"])
-        self.assertEqual(data["latest"], "1.2.0")
+        self.assertEqual(data["latest"], "1.3.0")
         self.assertTrue(data["can_install"])
         # Hanya rilis non-versi: belum ada rilis versi aplikasi.
         data = gti.update_check_data(opener=_mock_opener([paket], body))
@@ -1355,7 +1580,7 @@ class TestUpdate(Sandbox):
         self.assertFalse(data["available"])
         self.assertIn("tidak ditemukan", data["error"])
         payload, body = _release_payload(
-            url="https://jahat.example/Pemasang-Tema-GRUB-1.2.0-x86_64.AppImage")
+            url="https://jahat.example/Pemasang-Tema-GRUB-1.3.0-x86_64.AppImage")
         data = gti.update_check_data(opener=_mock_opener(payload, body))
         self.assertFalse(data["available"])
         self.assertIn("repo resmi", data["error"])
@@ -1625,11 +1850,49 @@ class TestGuiStub(Sandbox):
             self.assertEqual(win.btn_usb_cd.get_label(),
                              "Matikan abaikan mode CD driver")
             self.assertIn("AKTIF", win.usb_cd_status.get_text())
-            # Entri penyelamat tidak bisa di-uncheck di tab Urutan.
-            win.ostore.append([True, "Penyelamat [G]", "Entri",
-                               gti.RESCUE_IDS[0]])
+            # Tab Urutan: entri penyelamat tidak bisa di-uncheck dan
+            # tidak bisa diganti nama; entri biasa bisa diganti nama
+            # dan kiriman Terapkan memuat renames.
+            win.run_json = lambda argv, root, cb: cb({"entries": [
+                {"key": gti.RESCUE_IDS[0], "title": "Penyelamat [G]",
+                 "original_title": "Penyelamat [G]", "renamed": False,
+                 "type": "entry", "hidden": False, "rescue": True},
+                {"key": "mint", "title": "Linux Mint",
+                 "original_title": "Linux Mint", "renamed": False,
+                 "type": "entry", "hidden": False, "rescue": False},
+                {"key": "advanced",
+                 "title": "Advanced options for Ubuntu",
+                 "original_title": "Advanced options for Ubuntu",
+                 "renamed": False, "type": "submenu",
+                 "hidden": True, "rescue": False}]})
+            win.load_entries()
+            self.assertEqual(len(win.ostore.rows), 3)
+            self.assertFalse(win.ostore.rows[0][5])  # penyelamat
+            self.assertTrue(win.ostore.rows[1][5])   # bisa ganti nama
+            self.assertFalse(win.ostore.rows[2][0])  # tersembunyi tampil
             win.on_toggle_entry(None, "0")
             self.assertTrue(win.ostore.rows[0][0])
+            win.on_name_edited(None, "0", "Nama Baru")
+            self.assertEqual(win.ostore.rows[0][1], "Penyelamat [G]")
+            win.on_name_edited(None, "1", "a'b")
+            self.assertEqual(win.ostore.rows[1][1], "Linux Mint")
+            win.on_name_edited(None, "1", "Mint Saya")
+            self.assertEqual(win.ostore.rows[1][1], "Mint Saya")
+            sent = []
+            orig_start = win.start
+            win.start = lambda argv, *a, **k: sent.append(list(argv))
+            win.confirm = lambda text: True
+            try:
+                win.on_apply_order()
+            finally:
+                win.start = orig_start
+            self.assertEqual(sent[0][:2], ["set-order", "--data"])
+            payload = json.loads(sent[0][2])
+            self.assertEqual(payload["renames"], {"mint": "Mint Saya"})
+            self.assertEqual(payload["hidden"], ["advanced"])
+            # Kembalikan nama asli entri terpilih.
+            win.ostore.rows[1][1] = win.ostore.rows[1][4]
+            self.assertEqual(win.ostore.rows[1][1], "Linux Mint")
             # Alur pasang dari arsip: ekstrak sebagai pengguna, lalu perintah
             # admin menerima folder hasil ekstrak + cleanup-temp.
             zpath = os.path.join(self.root, "tema-gui.zip")

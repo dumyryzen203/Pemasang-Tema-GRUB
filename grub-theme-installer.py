@@ -27,7 +27,8 @@ Yang dilakukan saat install:
   4. Menjalankan update-grub / grub-mkconfig / grub2-mkconfig.
 
 Fitur tambahan:
-  * Urutan & penyembunyian entri menu boot (seperti Grub Customizer).
+  * Urutan, penyembunyian & ganti nama entri menu boot (seperti Grub
+    Customizer); semua reversibel tanpa menghapus entri.
   * Entri Penyelamat hotkey di menu GRUB (blok berpenanda di
     /etc/grub.d/40_custom): G = boot normal tampilan polos
     (gfxpayload=text), T = mode teks TTY anti-blank
@@ -65,7 +66,7 @@ import urllib.request
 import zipfile
 
 APP = "Pemasang Tema GRUB"
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 # Awalan path sistem. Sengaja TIDAK diambil dari environment: proses root tidak
 # boleh diarahkan ke folder lain oleh variabel lingkungan. Uji otomatis
 # mengganti konstanta ini langsung di modul (monkeypatch), bukan lewat env.
@@ -825,10 +826,29 @@ def get_backup(bid):
     return os.path.join(BACKUP_DIR, bid), meta
 
 
-# ---------------------------------------- urutan & penyembunyian entri menu
+# --------------------------- urutan, sembunyi & ganti nama entri menu
+def _valid_new_name(name):
+    """Nama baru entri menu yang aman ditulis ke grub.cfg, atau None.
+
+    1-120 karakter setelah strip, tanpa karakter kontrol/newline dan
+    tanpa ' " $ ` \\ — nama ditulis dalam kutip tunggal di baris
+    menuentry/submenu, jadi karakter itu bisa merusak sintaks GRUB."""
+    if not isinstance(name, str):
+        return None
+    name = name.strip()
+    if not 1 <= len(name) <= 120:
+        return None
+    if any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return None
+    if any(c in "'\"$`\\" for c in name):
+        return None
+    return name
+
+
 def _clean_state(d):
     """Validasi isi pengaturan urutan menu dari berkas JSON mana pun."""
-    st = {"order": [], "hidden": [], "titles": {}, "cfg_sha": ""}
+    st = {"order": [], "hidden": [], "titles": {}, "renames": {},
+          "types": {}, "cfg_sha": ""}
     if not isinstance(d, dict):
         return st
     for k in ("order", "hidden"):
@@ -841,6 +861,20 @@ def _clean_state(d):
         st["titles"] = {k: v[:300] for k, v in titles.items()
                         if isinstance(k, str) and isinstance(v, str)
                         and 0 < len(k) <= 300}
+    renames = d.get("renames")
+    if isinstance(renames, dict):
+        # Entri penyelamat tidak pernah diganti nama (judulnya memuat
+        # petunjuk hotkey [G]/[T]/[R]); nama tidak valid dibuang.
+        st["renames"] = {k: _valid_new_name(v)
+                         for k, v in list(renames.items())[:500]
+                         if isinstance(k, str) and 0 < len(k) <= 300
+                         and k not in RESCUE_IDS
+                         and _valid_new_name(v) is not None}
+    types = d.get("types")
+    if isinstance(types, dict):
+        st["types"] = {k: v for k, v in types.items()
+                       if isinstance(k, str) and 0 < len(k) <= 300
+                       and v in ("entry", "submenu")}
     if isinstance(d.get("cfg_sha"), str):
         st["cfg_sha"] = d["cfg_sha"][:128]
     return st
@@ -869,7 +903,7 @@ def clear_state():
 
 
 def is_custom(st):
-    return bool(st["order"] or st["hidden"])
+    return bool(st["order"] or st["hidden"] or st.get("renames"))
 
 
 _HDR = re.compile(r"^[ \t]*(menuentry|submenu)\s+(?:'([^']*)'|\"([^\"]*)\"|([^\s{]+))", re.M)
@@ -907,7 +941,11 @@ def _unit_info(text, is_if):
     heads = list(_HDR.finditer(text))
     titles = [(m.group(2) or m.group(3) or m.group(4) or "")
               .encode("utf-8", "replace").decode("utf-8") for m in heads]
-    title = " / ".join(titles[:2]) if is_if else titles[0]
+    # Judul tampil = judul menuentry/submenu pertama (yang diganti nama
+    # bila pengguna menggantinya). Kunci fallback tanpa --id tetap
+    # memakai gabungan dua judul pertama agar stabil untuk blok if.
+    title = titles[0]
+    key_title = " / ".join(titles[:2]) if is_if else titles[0]
     typ = "submenu" if (not is_if and heads[0].group(1) == "submenu") else "entry"
     # ID hanya dari baris judul entri ini sendiri (sebelum '{' pembuka), bukan
     # dari entri anak di dalam submenu — kalau tidak, kunci submenu berubah
@@ -920,7 +958,7 @@ def _unit_info(text, is_if):
         head = text[first.start():line_end if line_end >= 0 else len(text)]
     m = _ID.search(head)
     return {"title": title, "type": typ, "text": text,
-            "key": m.group(1) if m else "t:" + title}
+            "key": m.group(1) if m else "t:" + key_title}
 
 
 def parse_cfg(text):
@@ -1006,22 +1044,51 @@ def parse_cfg(text):
     return segs
 
 
+def _renamed_text(entry, new_name):
+    """Teks entri dengan judul header pertamanya diganti new_name.
+
+    Hanya rentang judul (beserta kutipnya) yang berubah; isi blok lain
+    persis byte-per-byte. Untuk blok if...fi yang diganti adalah
+    menuentry pertama di dalamnya, untuk submenu judul submenunya
+    (anak-anaknya tidak disentuh)."""
+    text = entry["text"]
+    m = _HDR.search(text)
+    if not m:
+        raise Fail("Judul entri tidak ditemukan; grub.cfg tidak diubah.")
+    for g in (2, 3):  # judul berkutip tunggal / ganda
+        if m.group(g) is not None:
+            start, end = m.start(g) - 1, m.end(g) + 1
+            break
+    else:  # judul tanpa kutip
+        start, end = m.span(4)
+    return text[:start] + "'" + new_name + "'" + text[end:]
+
+
 def apply_state(text, st):
-    """Kembalikan teks grub.cfg dengan urutan & penyembunyian sesuai st."""
+    """Kembalikan teks grub.cfg dengan urutan, penyembunyian & ganti
+    nama sesuai st. Entri tersembunyi dibuang dari hasil (tetapi
+    kunci + judul aslinya disimpan di st agar bisa ditampilkan lagi
+    utuh); entri tampil yang diganti nama hanya berubah judulnya."""
     segs = parse_cfg(text)
     ents = [v for k, v in segs if k == "entry"]
     if not ents:
         raise Fail("Tidak ada entri menu di grub.cfg.")
     by = {e["key"]: e for e in ents}
     in_order = set(st["order"])
-    # Entri Penyelamat tidak pernah disembunyikan, walau pengaturan lama
-    # (atau suntingan manual) memuat id-nya di daftar sembunyi.
+    # Entri Penyelamat tidak pernah disembunyikan/diganti nama, walau
+    # pengaturan lama (atau suntingan manual) memuat id-nya.
     hidden = set(st["hidden"]) - set(RESCUE_IDS)
+    renames = {k: v for k, v in (st.get("renames") or {}).items()
+               if k not in RESCUE_IDS and _valid_new_name(v) == v}
     ordered = [by[k] for k in dict.fromkeys(st["order"]) if k in by]
     ordered += [e for e in ents if e["key"] not in in_order]
     vis = [e for e in ordered if e["key"] not in hidden]
     if not vis:
         raise Fail("Semua entri disembunyikan. Minimal satu entri harus tampil.")
+    expected = {}
+    for e in vis:
+        expected[e["key"]] = (_renamed_text(e, renames[e["key"]])
+                              if e["key"] in renames else e["text"])
     it = iter(vis)
     parts = []
     for kind, val in segs:  # entri mengisi "slot" aslinya sesuai urutan baru
@@ -1029,14 +1096,35 @@ def apply_state(text, st):
             parts.append(val)
         else:
             nxt = next(it, None)
-            parts.append(nxt["text"] if nxt else "")
+            parts.append(expected[nxt["key"]] if nxt else "")
     new = "".join(parts)
-    again = sorted(v["text"] for k, v in parse_cfg(new) if k == "entry")
-    if again != sorted(e["text"] for e in vis):
+    # Verifikasi: jumlah entri tampil sama, kunci sama (entri tanpa
+    # --id kuncinya berasal dari judul, jadi ikut berubah nama),
+    # judul sesuai rename, dan teks tiap entri identik dengan aslinya
+    # kecuali rentang judul.
+    again = [v for k, v in parse_cfg(new) if k == "entry"]
+    exp_keys = sorted("t:" + renames[e["key"]]
+                      if e["key"] in renames
+                      and e["key"] == "t:" + e["title"] else e["key"]
+                      for e in vis)
+    if len(again) != len(vis) \
+            or sorted(e["key"] for e in again) != exp_keys \
+            or sorted(e["text"] for e in again) \
+            != sorted(expected.values()):
         raise Fail("Verifikasi hasil gagal; grub.cfg tidak diubah.")
-    keep = {e["key"] for e in ents} | hidden
+    keep = {e["key"] for e in ents} | hidden | set(renames)
     st["titles"] = {k: v for k, v in st["titles"].items() if k in keep}
-    st["titles"].update({e["key"]: e["title"] for e in ents})
+    for e in ents:
+        # Judul ASLI disimpan untuk entri tersembunyi/diganti nama.
+        # Bila cfg yang dibaca sudah hasil rename (reapply manual),
+        # judul di cfg adalah nama baru — jangan timpa judul asli.
+        if e["key"] in renames and e["title"] == renames[e["key"]] \
+                and e["key"] in st["titles"]:
+            continue
+        st["titles"][e["key"]] = e["title"]
+    st["types"] = {k: v for k, v in (st.get("types") or {}).items()
+                   if k in keep}
+    st["types"].update({e["key"]: e["type"] for e in ents})
     return new
 
 
@@ -1286,7 +1374,7 @@ def run_update():
         if rescue_keys:
             _verify_rescue_in_cfg(result, rescue_keys)
         if is_custom(st):
-            out("Menerapkan urutan & penyembunyian menu...")
+            out("Menerapkan urutan, penyembunyian & ganti nama menu...")
             result = apply_state(result, st)
             if rescue_keys:
                 _verify_rescue_in_cfg(result, rescue_keys)
@@ -3151,7 +3239,8 @@ def cmd_reset(a):
         sync_hook()
     except (OSError, Fail) as e:
         out("PERINGATAN: hook apt gagal dihapus: %s" % e)
-    out("Tema dinonaktifkan; pengaturan urutan/sembunyi menu dihapus.")
+    out("Tema dinonaktifkan; pengaturan urutan/sembunyi/ganti nama "
+        "menu dihapus (semua entri tampil lagi dengan nama asli).")
     if usb_cd_ignore_enabled(original):
         out("Catatan: abaikan mode CD driver WiFi USB tetap aktif "
             "(itu perbaikan boot, bukan tema). Matikan dari tab "
@@ -3166,19 +3255,47 @@ def cmd_entries(a):
     try:
         ents = [v for k, v in parse_cfg(read_text(cfg_path())) if k == "entry"]
         st = load_state()
+        renames = st.get("renames") or {}
         by = {e["key"]: e for e in ents}
+        # Entri tanpa --id yang sudah diganti nama: kuncinya di grub.cfg
+        # berasal dari nama baru. Petakan kembali ke kunci pengaturan
+        # agar urutan/sembunyi/nama tetap menempel ke entri yang sama.
+        remap = {}
+        for e in ents:
+            if e["key"] in renames or e["key"] in st["order"]:
+                continue
+            for k, v in renames.items():
+                if k not in by and k not in remap.values() \
+                        and e["title"] == v and k.startswith("t:"):
+                    remap[e["key"]] = k
+                    by[k] = e
+                    break
         hidden = set(st["hidden"])
-        keys = list(dict.fromkeys(st["order"] + [e["key"] for e in ents] + st["hidden"]))
+        cfg_keys = [remap.get(e["key"], e["key"]) for e in ents]
+        keys = list(dict.fromkeys(
+            st["order"] + cfg_keys + st["hidden"] + list(renames)))
         rows = []
         for k in keys:
+            renamed = k in renames
             if k in by:
-                title, typ = by[k]["title"], by[k]["type"]
-            elif k in hidden:
-                title, typ = st["titles"].get(k, k), "entry"
+                e = by[k]
+                typ = e["type"]
+                original = st["titles"].get(k, e["title"]) if renamed \
+                    else e["title"]
+                title = renames[k] if renamed else e["title"]
+            elif k in hidden or renamed:
+                # Tersembunyi: tidak ada di grub.cfg, tetap terdaftar
+                # dari pengaturan agar bisa ditampilkan lagi utuh.
+                typ = (st.get("types") or {}).get(k, "entry")
+                original = st["titles"].get(k, k)
+                title = renames[k] if renamed else original
             else:
                 continue
-            rows.append({"key": k, "title": title, "type": typ,
-                         # Penyelamat selalu tampil, tidak bisa disembunyikan.
+            rows.append({"key": k, "title": title,
+                         "original_title": original,
+                         "renamed": renamed, "type": typ,
+                         # Penyelamat selalu tampil, tidak bisa
+                         # disembunyikan/diganti nama.
                          "hidden": k in hidden and k not in RESCUE_IDS,
                          "rescue": k in RESCUE_IDS})
         print(json.dumps({"entries": rows}))
@@ -3187,34 +3304,76 @@ def cmd_entries(a):
 
 
 def cmd_set_order(a):
+    """Atur urutan/sembunyi/ganti nama entri menu.
+
+    JSON: {"order": [...], "hidden": [...], "renames": {key: nama}}.
+    "renames" opsional: GUI selalu mengirim daftar lengkapnya; CLI
+    tanpa "renames" mempertahankan ganti nama yang sudah ada."""
     need_root()
     try:
         d = json.loads(a.data)
         order, hidden = d["order"], d["hidden"]
+        renames = d.get("renames")  # None = pertahankan yang lama
         ok = (isinstance(order, list) and isinstance(hidden, list)
               and len(order) <= 500 and len(hidden) <= 500
-              and all(isinstance(x, str) and 0 < len(x) <= 300 for x in order + hidden))
-    except (ValueError, KeyError, TypeError):
+              and all(isinstance(x, str) and 0 < len(x) <= 300 for x in order + hidden)
+              and (renames is None or (isinstance(renames, dict)
+                   and len(renames) <= 500
+                   and all(isinstance(k, str) and 0 < len(k) <= 300
+                           for k in renames))))
+    except (ValueError, KeyError, TypeError, AttributeError):
         ok = False
     if not ok:
         raise Fail("Data urutan tidak valid.")
+    if renames is not None:
+        cleaned = {}
+        for k, v in renames.items():
+            name = _valid_new_name(v)
+            if name is None:
+                raise Fail("Nama baru entri tidak valid: %r. Nama harus "
+                           "1-120 karakter, tanpa tanda kutip, $, `, \\, "
+                           "atau baris baru. Tidak ada yang diubah." % (v,))
+            cleaned[k] = name
+        renames = cleaned
     lines = read_default()
     if not _find_tool("grub-mkconfig", "grub2-mkconfig"):
         raise Fail("Perintah grub-mkconfig tidak ditemukan; tidak ada yang diubah.")
     old = load_state()
+    if renames is None:
+        renames = dict(old.get("renames") or {})
     stripped = [k for k in hidden if k in RESCUE_IDS]
     if stripped:
         hidden = [k for k in hidden if k not in RESCUE_IDS]
         out("PERINGATAN: entri penyelamat tidak boleh disembunyikan; "
             "penyembunyiannya dibatalkan agar hotkey tetap bisa dipakai.")
-    new = _clean_state(dict(old, order=order, hidden=hidden))
+    stripped = [k for k in renames if k in RESCUE_IDS]
+    if stripped:
+        renames = {k: v for k, v in renames.items()
+                   if k not in RESCUE_IDS}
+        out("PERINGATAN: entri penyelamat tidak boleh diganti nama "
+            "(judulnya memuat petunjuk hotkey); ganti namanya dibatalkan.")
+    # Nama sama dengan judul asli = kembali ke nama asli (rename dihapus).
+    originals = dict(old["titles"])
+    try:
+        for k, v in parse_cfg(read_text(cfg_path())):
+            if k == "entry" and not (v["key"] in (old.get("renames") or {})
+                                     and v["key"] in originals):
+                originals[v["key"]] = v["title"]
+    except (OSError, Fail):
+        pass
+    renames = {k: v for k, v in renames.items()
+               if originals.get(k) != v}
+    new = _clean_state(dict(old, order=order, hidden=hidden,
+                            renames=renames))
     default = _var_value(lines, "GRUB_DEFAULT")
     if default and default not in ("0", "saved") and not default.isdigit():
-        if default in new["hidden"] or default in (
-                old["titles"].get(k) for k in new["hidden"]):
-            out("PERINGATAN: GRUB_DEFAULT menunjuk entri yang disembunyikan; "
-                "GRUB bisa memilih entri lain saat boot.")
-    make_backup("atur urutan/sembunyi menu")
+        affected = list(new["hidden"]) + list(new["renames"])
+        if default in affected or default in (
+                originals.get(k) for k in affected):
+            out("PERINGATAN: GRUB_DEFAULT menunjuk entri yang "
+                "disembunyikan/diganti nama; GRUB bisa memilih entri "
+                "lain saat boot.")
+    make_backup("atur urutan/sembunyi/ganti nama menu")
     try:
         if is_custom(new):
             save_state(new)
@@ -3259,7 +3418,8 @@ def cmd_reset_order(a):
         sync_hook()  # hook tetap bila entri penyelamat terpasang
     except (OSError, Fail) as e:
         out("PERINGATAN: hook apt gagal diatur: %s" % e)
-    out("SELESAI. Urutan menu kembali ke bawaan.")
+    out("SELESAI. Urutan menu kembali ke bawaan: semua entri tampil "
+        "lagi dengan nama aslinya.")
     if rescue_installed():
         out("Entri penyelamat tetap terpasang dan hook apt tetap aktif "
             "untuk menjaganya setelah update kernel.")
@@ -3278,8 +3438,8 @@ def cmd_reapply(a):
         custom = is_custom(st)
         keys = _rescue_block_hotkeys_strict()
         if not custom and not keys:
-            out("Tidak ada pengaturan urutan/sembunyi menu dan tidak ada "
-                "entri penyelamat.")
+            out("Tidak ada pengaturan urutan/sembunyi/ganti nama menu "
+                "dan tidak ada entri penyelamat.")
             return
         cfg = cfg_path()
         text = read_text(cfg)
@@ -3335,7 +3495,7 @@ def cmd_reapply(a):
                 save_state(st)
             except (OSError, Fail) as e:
                 out("PERINGATAN: pengaturan menu gagal disimpan: %s" % e)
-            out("Urutan & penyembunyian menu diterapkan ulang.")
+            out("Urutan, penyembunyian & ganti nama menu diterapkan ulang.")
             _log("reapply berhasil")
             return
         # Penyelamat saja dan grub.cfg sudah benar (mis. baru dibuat ulang
@@ -3661,17 +3821,29 @@ def run_gui():
             box.set_border_width(10)
             self.controls.append_page(box, Gtk.Label(label="Urutan menu boot"))
             info = Gtk.Label(xalign=0, wrap=True)
-            info.set_text("Centang = tampil di menu GRUB. Entri paling atas menjadi default "
-                          "boot (bila GRUB_DEFAULT=0). Entri penyelamat hotkey tidak bisa "
-                          "disembunyikan. Cadangan dibuat otomatis sebelum "
-                          "perubahan diterapkan.")
+            info.set_text("Centang = tampil di menu GRUB. Hilangkan centang untuk "
+                          "menyembunyikan entri (termasuk submenu seperti "
+                          "\"Advanced options for Ubuntu\") — entri tidak dihapus, "
+                          "centang lagi untuk menampilkannya kembali utuh. Klik "
+                          "dua kali nama entri untuk mengganti namanya. Semua "
+                          "perubahan reversibel dan bertahan setelah update "
+                          "kernel. Entri paling atas menjadi default boot (bila "
+                          "GRUB_DEFAULT=0). Entri penyelamat hotkey tidak bisa "
+                          "disembunyikan/diganti nama. Cadangan dibuat otomatis "
+                          "sebelum perubahan diterapkan.")
             box.pack_start(info, False, False, 0)
-            self.ostore = Gtk.ListStore(bool, str, str, str)  # tampil, nama, jenis, key
+            # tampil, nama, jenis, key, nama asli, bisa diganti nama
+            self.ostore = Gtk.ListStore(bool, str, str, str, str, bool)
             self.otree = Gtk.TreeView(model=self.ostore)
             cell = Gtk.CellRendererToggle()
             cell.connect("toggled", self.on_toggle_entry)
             self.otree.append_column(Gtk.TreeViewColumn("Tampil", cell, active=0))
-            col = Gtk.TreeViewColumn("Nama entri", Gtk.CellRendererText(), text=1)
+            self.oname_cell = Gtk.CellRendererText()
+            self.oname_cell.set_property("editable", True)
+            self.oname_cell.connect("edited", self.on_name_edited)
+            col = Gtk.TreeViewColumn("Nama entri (klik dua kali untuk "
+                                     "ganti nama)", self.oname_cell,
+                                     text=1, editable=5)
             col.set_expand(True)
             self.otree.append_column(col)
             self.otree.append_column(Gtk.TreeViewColumn("Jenis", Gtk.CellRendererText(), text=2))
@@ -3685,6 +3857,8 @@ def run_gui():
             for label, cb in (("▲ Naik", lambda *_: self.move_entry(-1)),
                               ("▼ Turun", lambda *_: self.move_entry(1)),
                               ("Jadikan utama", lambda *_: self.move_entry(0)),
+                              ("Kembalikan nama asli",
+                               lambda *_: self.on_restore_name()),
                               ("Muat ulang", lambda *_: self.load_entries(self.entries_need_root))):
                 b = Gtk.Button(label=label)
                 b.connect("clicked", cb)
@@ -4047,6 +4221,45 @@ def run_gui():
                 return
             row[0] = not row[0]
 
+        def on_name_edited(self, _cell, path, new_text):
+            row = self.ostore[path]
+            if row[3] in RESCUE_IDS:
+                self.ostatus.set_text(
+                    "Entri penyelamat tidak bisa diganti nama "
+                    "(judulnya memuat petunjuk hotkey).")
+                return
+            name = _valid_new_name(new_text)
+            if name is None:
+                self.ostatus.set_text(
+                    "Nama tidak valid: harus 1-120 karakter, tanpa "
+                    "tanda kutip, $, `, \\, atau baris baru.")
+                return
+            row[1] = name
+            self.ostatus.set_text(
+                "Nama akan diganti saat 'Terapkan ke GRUB' ditekan."
+                if name != row[4] else
+                "Nama kembali ke nama asli saat 'Terapkan ke GRUB' "
+                "ditekan.")
+
+        def on_restore_name(self, *_):
+            try:
+                model, it = self.otree.get_selection().get_selected()
+            except (TypeError, ValueError):
+                model, it = self.ostore, None
+            if not it:
+                self.ostatus.set_text(
+                    "Pilih dulu entri yang namanya mau dikembalikan.")
+                return
+            row = model[it]
+            if row[3] in RESCUE_IDS:
+                self.ostatus.set_text(
+                    "Entri penyelamat tidak bisa diganti nama.")
+                return
+            row[1] = row[4]
+            self.ostatus.set_text(
+                "Nama asli akan kembali saat 'Terapkan ke GRUB' "
+                "ditekan.")
+
         def run_json(self, argv, root, cb, timeout=30):
             def work():
                 try:
@@ -4097,10 +4310,13 @@ def run_gui():
                 self.ostore.clear()
                 for e in data["entries"]:
                     if isinstance(e, dict) and isinstance(e.get("key"), str):
+                        title = str(e.get("title", e["key"]))
                         self.ostore.append([
-                            not e.get("hidden"), str(e.get("title", e["key"])),
+                            not e.get("hidden"), title,
                             "Submenu" if e.get("type") == "submenu" else "Entri",
-                            e["key"]])
+                            e["key"],
+                            str(e.get("original_title", title)),
+                            e["key"] not in RESCUE_IDS])
                 self.ostatus.set_text("%d entri." % len(self.ostore))
             self.run_json(["entries"], root, done)
 
@@ -4422,17 +4638,34 @@ def run_gui():
         def on_apply_order(self, *_):
             order = [r[3] for r in self.ostore]
             hidden = [r[3] for r in self.ostore if not r[0]]
+            renames = {}
+            for r in self.ostore:
+                if r[3] in RESCUE_IDS or r[1] == r[4]:
+                    continue
+                name = _valid_new_name(r[1])
+                if name is None:
+                    self.ostatus.set_text(
+                        "Nama entri '%s' tidak valid: harus 1-120 "
+                        "karakter, tanpa tanda kutip, $, `, \\, atau "
+                        "baris baru." % r[4])
+                    return
+                renames[r[3]] = name
             if not order:
                 self.log("Daftar entri kosong. Klik 'Muat ulang'.\n")
             elif len(hidden) == len(order):
                 self.log("Minimal satu entri harus tampil.\n")
-            elif self.confirm("Terapkan urutan & penyembunyian menu?\n\ngrub.cfg akan dibuat "
-                              "ulang (dengan cadangan otomatis)."):
+            elif self.confirm("Terapkan urutan, penyembunyian & ganti nama menu?\n\n"
+                              "Entri yang tidak dicentang disembunyikan "
+                              "(tidak dihapus; centang lagi untuk "
+                              "menampilkannya kembali). grub.cfg akan "
+                              "dibuat ulang (dengan cadangan otomatis)."):
                 self.start(["set-order", "--data",
-                            json.dumps({"order": order, "hidden": hidden})])
+                            json.dumps({"order": order, "hidden": hidden,
+                                        "renames": renames})])
 
         def on_reset_order(self, *_):
-            if self.confirm("Kembalikan urutan menu ke bawaan dan tampilkan semua entri?"):
+            if self.confirm("Kembalikan urutan menu ke bawaan, tampilkan semua "
+                            "entri, dan kembalikan semua nama ke nama asli?"):
                 self.start(["reset-order"])
 
         def on_backup_now(self, *_):
@@ -4454,7 +4687,8 @@ def run_gui():
 
         def on_reset(self, *_):
             if self.confirm("Kembalikan GRUB ke tampilan bawaan?\n\nTema dinonaktifkan, "
-                            "pengaturan urutan/sembunyi menu dihapus, dan entri "
+                            "pengaturan urutan/sembunyi/ganti nama menu dihapus "
+                            "(semua entri tampil lagi dengan nama asli), dan entri "
                             "penyelamat hotkey juga dihapus (file tema dan entri "
                             "custom lain tidak dihapus). Abaikan mode CD "
                             "driver WiFi USB tidak ikut dimatikan. Kondisi "
@@ -4514,10 +4748,10 @@ def _build_parser():
     db.add_argument("id")
     sub.add_parser("reset", help="kembalikan GRUB ke bawaan (tema off + urutan menu default)")
     sub.add_parser("entries", help="daftar entri menu boot (JSON)")
-    so = sub.add_parser("set-order", help="atur urutan/sembunyi entri menu")
+    so = sub.add_parser("set-order", help="atur urutan/sembunyi/ganti nama entri menu")
     so.add_argument("--data", required=True,
                     help='JSON: {"order":[...],"hidden":[...]}')
-    sub.add_parser("reset-order", help="hapus pengaturan urutan/sembunyi menu")
+    sub.add_parser("reset-order", help="hapus pengaturan urutan/sembunyi/ganti nama menu")
     ra = sub.add_parser("reapply", help="terapkan ulang pengaturan menu ke grub.cfg")
     ra.add_argument("--if-changed", action="store_true")
     sub.add_parser("rescue-status",
